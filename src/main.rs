@@ -20,6 +20,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+mod web;
+
 // ---------------- configuration ----------------
 #[derive(Clone)]
 struct Config {
@@ -143,6 +145,7 @@ fn metric_flag(flag: &str) -> Option<&'static str> {
         "--gpu-temp" => "gpu.temperature",
         "--gpu-hotspot" => "gpu.hotspot",
         "--gpu-power" => "gpu.power",
+        "--gpu-voltage" => "gpu.voltage",
         "--gpu-frequency" => "gpu.frequency",
         "--gpu-vram" => "gpu.vram.used",
         "--gpu-fan" => "gpu.fan",
@@ -152,11 +155,13 @@ fn metric_flag(flag: &str) -> Option<&'static str> {
         "--ram-available" => "ram.available",
         "--ram-cached" => "ram.cached",
         "--ram-buffers" => "ram.buffers",
+        "--ram-speed" => "ram.speed",
         "--swap" => "ram.swap.used",
         "--disk-usage" => "disk.read",
         "--disk-read" => "disk.read",
         "--disk-write" => "disk.write",
         "--disk-iops" => "disk.iops",
+        "--disk-active" => "disk.active",
         "--disk-temp" => "disk.temperature",
         "--disk-health" => "disk.health",
         "--network-download" => "network.download",
@@ -269,11 +274,12 @@ SECTIONS
 INDIVIDUAL METRICS
   --cpu-usage --cpu-temp --cpu-power --cpu-frequency --cpu-voltage
   --cpu-pl1 --cpu-pl2 --cpu-cores --cpu-core N
-  --gpu-usage --gpu-temp --gpu-hotspot --gpu-power --gpu-frequency
-  --gpu-vram --gpu-fan
+  --gpu-usage --gpu-temp --gpu-hotspot --gpu-power --gpu-voltage
+  --gpu-frequency --gpu-vram --gpu-fan
   --ram-usage --ram-used --ram-free --ram-available --ram-cached
-  --ram-buffers --swap
-  --disk-read --disk-write --disk-iops --disk-temp --disk-health
+  --ram-buffers --ram-speed --swap
+  --disk-read --disk-write --disk-iops --disk-active
+  --disk-temp --disk-health
   --network-download --network-upload --network-total
   --network-ping --network-packet-loss --network-interface IFACE
   --fan-rpm --battery-level --battery-voltage --battery-power --uptime
@@ -577,15 +583,19 @@ fn run_ipc(shared: Arc<Shared>, cfg: Config) -> std::io::Result<()> {
 }
 
 // ---------------- optional HTTP + WebSocket ----------------
-fn http_respond(stream: &mut std::net::TcpStream, status: &str,
-                ctype: &str, body: &str) {
+fn http_respond_with_cache(stream: &mut std::net::TcpStream, status: &str,
+                ctype: &str, cache_control: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: X-API-Key, Authorization\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-        status, ctype, body.len(), body);
+         Cache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
+        status, ctype, body.len(), cache_control, body);
     let _ = stream.write_all(resp.as_bytes());
+}
+fn http_respond(stream: &mut std::net::TcpStream, status: &str,
+                ctype: &str, body: &str) {
+    http_respond_with_cache(stream, status, ctype, "no-store", body);
 }
 fn authorized(head: &str, token: &Option<String>) -> bool {
     let Some(token) = token else { return true };
@@ -706,12 +716,15 @@ fn http_route(path: &str, shared: &Shared, cfg: &Config) -> Option<Value> {
         "/api/v1/gpu/temperature" => metric("gpu.temperature"),
         "/api/v1/gpu/hotspot" => metric("gpu.hotspot"),
         "/api/v1/gpu/power" => metric("gpu.power"),
+        "/api/v1/gpu/voltage" => metric("gpu.voltage"),
         "/api/v1/gpu/frequency" => metric("gpu.frequency"),
         "/api/v1/gpu/vram" => metric("gpu.vram.used"),
         "/api/v1/ram/usage" => metric("ram.usage"),
         "/api/v1/ram/free" => metric("ram.free"),
         "/api/v1/ram/available" => metric("ram.available"),
         "/api/v1/ram/cached" => metric("ram.cached"),
+        "/api/v1/ram/speed" => metric("ram.speed"),
+        "/api/v1/disk/active" => metric("disk.active"),
         "/api/v1/network/download" => metric("network.download"),
         "/api/v1/network/upload" => metric("network.upload"),
         "/api/v1/network/ping" => {
@@ -740,6 +753,7 @@ fn run_http(shared: Arc<Shared>, cfg: Config) {
     };
     println!("HTTP API: http://{}:{}/api/v1/all (WebSocket: /api/v1/stream)",
         cfg.http_host, cfg.http_port);
+    println!("Widget Studio UI: http://{}:{}/", cfg.http_host, cfg.http_port);
     for stream in listener.incoming() {
         let mut stream = match stream { Ok(s) => s, Err(_) => continue };
         let shared = Arc::clone(&shared);
@@ -762,6 +776,16 @@ fn run_http(shared: Arc<Shared>, cfg: Config) {
             if method != "GET" {
                 http_respond(&mut stream, "405 Method Not Allowed",
                     "application/json", "{\"error\":\"only GET\"}");
+                return;
+            }
+            // Embedded Widget Studio UI (public, no hardware data in assets).
+            if let Some(asset) = web::asset(&path) {
+                http_respond_with_cache(&mut stream, "200 OK",
+                    asset.content_type, asset.cache_control, asset.body);
+                return;
+            }
+            if path == "/favicon.ico" {
+                http_respond(&mut stream, "204 No Content", "image/x-icon", "");
                 return;
             }
             if path.starts_with("/api/") && !authorized(&head, &token) {

@@ -60,6 +60,7 @@ pub fn registry(snap: &Value) -> Vec<Value> {
             ("gpu.temperature", "GPU Temperature", "celsius"),
             ("gpu.hotspot", "GPU Hotspot", "celsius"),
             ("gpu.power", "GPU Power", "watt"),
+            ("gpu.voltage", "GPU Voltage", "volt"),
             ("gpu.frequency", "GPU Frequency", "megahertz"),
             ("gpu.vram.used", "GPU VRAM Used", "bytes"),
             ("gpu.vram.total", "GPU VRAM Total", "bytes"),
@@ -71,11 +72,12 @@ pub fn registry(snap: &Value) -> Vec<Value> {
     for (i, g) in gpus.iter().enumerate() {
         let dev = format!("gpu{}", i);
         let g_ = |k: &str| g.get(k).and_then(|v| v.as_f64());
-        let fields: [(&str, &str, Option<f64>, &str); 8] = [
+        let fields: [(&str, &str, Option<f64>, &str); 9] = [
             ("usage", "GPU Usage", g_("usage"), "percent"),
             ("temperature", "GPU Temperature", g_("temp"), "celsius"),
             ("hotspot", "GPU Hotspot", g_("hotspot"), "celsius"),
             ("power", "GPU Power", g_("power_w"), "watt"),
+            ("voltage", "GPU Voltage", g_("voltage"), "volt"),
             ("frequency", "GPU Frequency", g_("freq_mhz"), "megahertz"),
             ("vram.used", "GPU VRAM Used", g_("vram_used"), "bytes"),
             ("vram.total", "GPU VRAM Total", g_("vram_total"), "bytes"),
@@ -108,6 +110,8 @@ pub fn registry(snap: &Value) -> Vec<Value> {
     ] {
         out.push(sensor(id, name, "ram0", f(snap, path), "bytes", ts, "procfs"));
     }
+    out.push(sensor("ram.speed", "RAM Speed", "ram0",
+        f(snap, "/memory/freq_mhz"), "megahertz", ts, "dmidecode"));
     // Disk
     out.push(sensor("disk.read", "Disk Read Throughput", "disk0",
         f(snap, "/disk/read_bps"), "bytes_per_second", ts, "procfs"));
@@ -115,6 +119,8 @@ pub fn registry(snap: &Value) -> Vec<Value> {
         f(snap, "/disk/write_bps"), "bytes_per_second", ts, "procfs"));
     out.push(sensor("disk.iops", "Disk IOPS", "disk0",
         f(snap, "/disk/iops"), "operations_per_second", ts, "procfs"));
+    out.push(sensor("disk.active", "Disk Active Time", "disk0",
+        f(snap, "/disk/devices/0/active_percent"), "percent", ts, "procfs"));
     out.push(sensor("disk.temperature", "Disk Temperature", "disk0",
         None, "celsius", ts, "none"));
     out.push(sensor("disk.health", "Disk Health", "disk0",
@@ -222,7 +228,24 @@ mod tests {
         assert_eq!(get("cpu.temperature")["value"], Value::Null);
         assert_eq!(get("cpu.temperature")["available"], false);
         assert_eq!(get("gpu.usage")["available"], false);
+        assert_eq!(get("gpu.voltage")["available"], false);
+        assert_eq!(get("disk.active")["available"], false);
         assert_eq!(get("ram.usage")["value"], 50.0);
         assert_eq!(get("cpu.core1.usage")["value"], 20.0);
+
+        let snap = json!({"ts": 1798410000000u64,
+            "cpu": {"usage": 10.0, "cores": [10.0]},
+            "memory": {"total": 1000, "used": 100, "type": "DDR4", "freq_mhz": 3200},
+            "disk": {"devices": [{"name": "nvme0n1", "active_percent": 35.0}]},
+            "gpu": [{"usage": 99.0, "voltage": 1.011}],
+            "sensors": [], "battery": []});
+        let reg = registry(&snap);
+        let get = |id: &str| reg.iter()
+            .find(|s| s["id"] == id).cloned().unwrap();
+        assert_eq!(get("gpu.voltage")["value"], 1.011);
+        assert_eq!(get("gpu0.voltage")["value"], 1.011);
+        assert_eq!(get("disk.active")["value"], 35.0);
+        assert_eq!(get("disk.active")["unit"], "percent");
+        assert_eq!(get("ram.speed")["value"], 3200.0);
     }
 }

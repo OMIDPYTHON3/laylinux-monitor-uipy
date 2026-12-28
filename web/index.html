@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="AMO Monitor Widget Studio — preview, combine and assign 107 Linux system-monitor widget designs.">
+  <title>AMO Monitor — Widget Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23121418'/%3E%3Cpath d='M6 17h5l2.5-7 4 14 2.6-7H26' fill='none' stroke='%2367e8f9' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#gallery">Skip to design gallery</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#" aria-label="AMO Monitor Widget Studio home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none"><path d="M5 17h5l2.6-7.5 4.2 14.5 2.7-7H27" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand-text"><strong>AMO</strong><span>Widget Studio</span></span>
+      </a>
+
+      <div class="topbar-right">
+        <div class="mode-switch" role="group" aria-label="Data source">
+          <button type="button" class="mode-btn" id="modeLive" aria-pressed="false" title="Connect to the local AMO Monitor daemon">
+            <span class="mode-dot" id="liveModeDot"></span>Live data
+          </button>
+          <button type="button" class="mode-btn is-active" id="modePreview" aria-pressed="true" title="Use the handoff sample values (preview only)">
+            Preview data
+          </button>
+        </div>
+        <button type="button" class="ghost-btn" id="sourceBtn" aria-expanded="false" aria-controls="sourcePopover">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true"><path d="M4 6h12M4 10h12M4 14h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="7" cy="6" r="1.7" fill="currentColor"/><circle cx="13" cy="10" r="1.7" fill="currentColor"/><circle cx="8.5" cy="14" r="1.7" fill="currentColor"/></svg>
+          <span class="source-label">Live source</span>
+        </button>
+        <span class="saved-chip" id="savedChip" role="status" aria-live="polite">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="M3 8.5 6.3 12 13 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Saved locally
+        </span>
+      </div>
+    </div>
+
+    <div class="source-popover" id="sourcePopover" hidden>
+      <form id="sourceForm" class="source-form">
+        <div class="source-form-head">
+          <div>
+            <strong>Live data source</strong>
+            <p>Connect to a running <code>amo-monitor --daemon --web-on</code> instance.</p>
+          </div>
+          <button type="button" class="icon-btn" id="closeSource" aria-label="Close live source settings">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <label class="field">
+          <span>Monitor URL</span>
+          <input type="url" id="apiBaseInput" placeholder="http://127.0.0.1:8765" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>API token <em>optional</em></span>
+          <input type="password" id="apiTokenInput" placeholder="X-API-Key value" autocomplete="off">
+        </label>
+        <div class="source-form-foot">
+          <span class="source-message" id="sourceMessage" role="status"></span>
+          <button type="submit" class="primary-btn" id="connectBtn">Connect</button>
+        </div>
+      </form>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="preview-panel" id="previewPanel" aria-label="Widget preview">
+      <div class="preview-bar">
+        <div class="preview-heading">
+          <div class="eyebrow-row">
+            <span class="eyebrow" id="previewEyebrow">Active design</span>
+            <span class="data-badge" id="dataBadge">Sample data</span>
+          </div>
+          <div class="preview-title-row">
+            <h1 id="previewTitle">Classic Ticker</h1>
+            <span class="chip chip-family" id="previewFamily">Ticker Strip</span>
+            <span class="chip chip-state" id="previewState">Applied</span>
+            <span class="chip chip-palette" id="previewPalette">Graphite</span>
+          </div>
+        </div>
+        <div class="preview-actions">
+          <button type="button" class="ghost-btn" id="cancelPreview" hidden>Cancel preview</button>
+          <button type="button" class="primary-btn" id="applyPreview" disabled>Applied</button>
+        </div>
+      </div>
+
+      <div class="widget-viewport" id="widgetViewport">
+        <div class="widget-stage" id="widgetStage" aria-live="polite"></div>
+      </div>
+
+      <div class="preview-footer">
+        <div class="name-editor">
+          <label for="customNameInput" id="customNameLabel">Custom name for Classic Ticker</label>
+          <div class="name-input-row">
+            <input type="text" id="customNameInput" maxlength="40" placeholder="e.g. Battlestation" autocomplete="off" spellcheck="false">
+            <span class="name-saved" id="nameSaved" aria-live="polite"></span>
+          </div>
+        </div>
+        <div class="preview-meta">
+          <span class="meta-item" id="previewSourceMeta">Preview snapshot · sample values only</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+          <span class="meta-item">Changes save in this browser</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="gallery-section" id="gallery" aria-labelledby="galleryTitle">
+      <div class="gallery-heading">
+        <div class="gallery-title-block">
+          <span class="eyebrow">Design gallery</span>
+          <h2 id="galleryTitle">Find the right look for one monitored system</h2>
+          <p>Themes re-colour whatever layout is active. Layouts and Ticker styles can be previewed, applied and given a custom name. Ticker Strip stays on one line and scrolls sideways on narrow screens.</p>
+        </div>
+        <div class="gallery-count" id="galleryCount" role="status" aria-live="polite">Showing 107 of 107 designs</div>
+      </div>
+
+      <div class="gallery-tools">
+        <div class="search-field">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="m13.5 13.5 3.2 3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <input type="search" id="searchInput" placeholder="Search names, styles, palettes…" autocomplete="off" spellcheck="false" aria-label="Search designs">
+          <button type="button" class="search-clear" id="searchClear" aria-label="Clear search" hidden>
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          </button>
+          <kbd class="search-kbd" aria-hidden="true">/</kbd>
+        </div>
+        <div class="family-chips" id="familyChips" role="group" aria-label="Filter by design family"></div>
+      </div>
+
+      <div id="galleryGroups" class="gallery-groups"></div>
+    </section>
+
+    <footer class="page-footer">
+      <p>One monitored system. The brief lists 87 source styles (20 themes, 10 original layouts, 36 Layout Lab, 21 Ticker Strip) and asks for 107 entries, so 20 named Curated Pairs complete the gallery without removing or replacing any source design.</p>
+      <button type="button" class="text-btn" id="resetBtn">Reset saved choices</button>
+    </footer>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="assets/themes.js"></script>
+  <script src="assets/catalog-original.js"></script>
+  <script src="assets/catalog-lab.js"></script>
+  <script src="assets/catalog-tickers.js"></script>
+  <script src="assets/catalog-curated.js"></script>
+  <script src="assets/designs.js"></script>
+  <script src="assets/core.js"></script>
+  <script src="assets/renderers-ticker.js"></script>
+  <script src="assets/renderers-original-a.js"></script>
+  <script src="assets/renderers-original-b.js"></script>
+  <script src="assets/renderers-lab-1.js"></script>
+  <script src="assets/renderers-lab-2.js"></script>
+  <script src="assets/renderers-lab-3.js"></script>
+  <script src="assets/renderers-lab-4.js"></script>
+  <script src="assets/renderers-lab-5.js"></script>
+  <script src="assets/ui.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

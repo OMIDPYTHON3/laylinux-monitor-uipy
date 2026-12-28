@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -95,6 +96,34 @@ fn meminfo() -> HashMap<String, u64> {
     }
     m
 }
+/// Memory type (e.g. DDR4/DDR5) and configured speed in MHz via dmidecode.
+/// Static hardware facts, so resolved at most once per process. Best effort:
+/// returns `(None, None)` when dmidecode is missing or lacks permission.
+fn memory_info() -> (Option<String>, Option<f64>) {
+    static CACHE: OnceLock<(Option<String>, Option<f64>)> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let Some(out) = run("dmidecode", &["-t", "17"]) else {
+            return (None, None);
+        };
+        let (mut ty, mut configured, mut speed) = (None, None, None);
+        for line in out.lines() {
+            let Some((k, v)) = line.trim().split_once(':') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if k == "Type" && ty.is_none() && v.contains("DDR") && !v.contains("Unknown") {
+                ty = Some(v.to_string());
+            } else if k == "Configured Memory Speed" && configured.is_none() {
+                configured = parse_mts(v);
+            } else if k == "Speed" && speed.is_none() {
+                speed = parse_mts(v);
+            }
+        }
+        (ty, configured.or(speed))
+    }).clone()
+}
+fn parse_mts(v: &str) -> Option<f64> {
+    let n = v.split_whitespace().next()?.parse::<f64>().ok()?;
+    if n > 0.0 { Some(n) } else { None }
+}
 
 // ---------- hwmon / thermal / battery / fans ----------
 struct Sensor { name: String, kind: String, value: f64, unit: String }
@@ -179,7 +208,7 @@ fn gpu_json() -> String {
             if p.len() >= 9 {
                 let f = |i: usize| p[i].parse::<f64>().map(num).unwrap_or_else(|_| "null".into());
                 items.push(format!(
-                    "{{\"name\":\"{}\",\"vendor\":\"NVIDIA\",\"usage\":{},\"temp\":{},\"power_w\":{},\"freq_mhz\":{},\"vram_used\":{},\"vram_total\":{},\"fan_percent\":{},\"fan_rpm\":null,\"hotspot\":null,\"driver\":\"{}\"}}",
+                    "{{\"name\":\"{}\",\"vendor\":\"NVIDIA\",\"usage\":{},\"temp\":{},\"power_w\":{},\"freq_mhz\":{},\"vram_used\":{},\"vram_total\":{},\"fan_percent\":{},\"fan_rpm\":null,\"hotspot\":null,\"voltage\":null,\"driver\":\"{}\"}}",
                     esc(p[0]), f(1), f(2), f(3), f(4),
                     p[5].parse::<f64>().map(|v| num(v * 1048576.0)).unwrap_or_else(|_| "null".into()),
                     p[6].parse::<f64>().map(|v| num(v * 1048576.0)).unwrap_or_else(|_| "null".into()),
@@ -202,7 +231,8 @@ fn gpu_json() -> String {
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|s| s.trim_end_matches("Mhz").trim_end_matches("MHz").parse().ok());
             // hwmon under the GPU device
-            let (mut temp, mut power, mut hotspot, mut fan_rpm) = (None, None, None, None);
+            let (mut temp, mut power, mut hotspot, mut fan_rpm, mut voltage) =
+                (None, None, None, None, None);
             if let Ok(hw) = fs::read_dir(dev.join("hwmon")) {
                 for h in hw.flatten() {
                     if let Ok(v) = read_path(&h.path().join("temp1_input")).trim().parse::<f64>() {
@@ -217,6 +247,9 @@ fn gpu_json() -> String {
                     if let Ok(v) = read_path(&h.path().join("fan1_input")).trim().parse::<f64>() {
                         fan_rpm = Some(v);
                     }
+                    if let Ok(v) = read_path(&h.path().join("in0_input")).trim().parse::<f64>() {
+                        voltage = Some(v / 1000.0);
+                    }
                 }
             }
             let vendor_name = match vendor.as_str() {
@@ -224,10 +257,10 @@ fn gpu_json() -> String {
             };
             if vendor_name == "NVIDIA" && !items.is_empty() { continue; }
             items.push(format!(
-                "{{\"name\":\"{} {}\",\"vendor\":\"{}\",\"usage\":{},\"temp\":{},\"power_w\":{},\"freq_mhz\":{},\"vram_used\":{},\"vram_total\":{},\"fan_percent\":null,\"fan_rpm\":{},\"hotspot\":{},\"driver\":null}}",
+                "{{\"name\":\"{} {}\",\"vendor\":\"{}\",\"usage\":{},\"temp\":{},\"power_w\":{},\"freq_mhz\":{},\"vram_used\":{},\"vram_total\":{},\"fan_percent\":null,\"fan_rpm\":{},\"hotspot\":{},\"voltage\":{},\"driver\":null}}",
                 vendor_name, name, vendor_name, opt_num(usage), opt_num(temp),
                 opt_num(power), opt_num(freq), opt_num(vram_used), opt_num(vram_total),
-                opt_num(fan_rpm), opt_num(hotspot)
+                opt_num(fan_rpm), opt_num(hotspot), opt_num(voltage)
             ));
         }
     }
@@ -239,13 +272,19 @@ fn gpu_json() -> String {
 struct Counters {
     cpu: Vec<CpuTimes>,
     disk_read: u64, disk_write: u64, disk_ops: u64,
+    disk_io: HashMap<String, u64>,
     net_rx: u64, net_tx: u64,
     at: Option<Instant>,
     proc_ticks: HashMap<i32, u64>,
 }
-fn disk_totals() -> (u64, u64, u64, Vec<String>) {
-    let (mut rd, mut wr, mut ops) = (0u64, 0u64, 0u64);
-    let mut devs = Vec::new();
+#[derive(Clone, Default)]
+struct DiskStat {
+    name: String, model: String, manufacturer: String,
+    size: u64, removable: bool,
+    sectors_read: u64, sectors_written: u64, ops: u64, io_ms: u64,
+}
+fn disk_stats() -> Vec<DiskStat> {
+    let mut out = Vec::new();
     for line in read("/proc/diskstats").lines() {
         let p: Vec<&str> = line.split_whitespace().collect();
         if p.len() < 14 { continue; }
@@ -256,20 +295,22 @@ fn disk_totals() -> (u64, u64, u64, Vec<String>) {
             || (name.starts_with("mmcblk") && !name.contains('p'))
             || name.starts_with("vd") && name.len() == 3;
         if !whole { continue; }
-        let sectors_read: u64 = p[5].parse().unwrap_or(0);
-        let sectors_written: u64 = p[9].parse().unwrap_or(0);
-        rd += sectors_read * 512;
-        wr += sectors_written * 512;
-        ops += p[3].parse::<u64>().unwrap_or(0) + p[7].parse::<u64>().unwrap_or(0);
-        let model = read(&format!("/sys/block/{}/device/model", name)).trim().to_string();
-        let size: u64 = read(&format!("/sys/block/{}/size", name)).trim().parse().unwrap_or(0);
-        devs.push(format!(
-            "{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"removable\":{}}}",
-            esc(name), esc(&model), size * 512,
-            read(&format!("/sys/block/{}/removable", name)).trim() == "1"
-        ));
+        let sys = format!("/sys/block/{}", name);
+        let vendor = read(&format!("{}/device/vendor", sys)).trim().to_string();
+        out.push(DiskStat {
+            name: name.to_string(),
+            model: read(&format!("{}/device/model", sys)).trim().to_string(),
+            manufacturer: vendor,
+            size: read(&format!("{}/size", sys)).trim().parse::<u64>().unwrap_or(0) * 512,
+            removable: read(&format!("{}/removable", sys)).trim() == "1",
+            sectors_read: p[5].parse().unwrap_or(0),
+            sectors_written: p[9].parse().unwrap_or(0),
+            ops: p[3].parse::<u64>().unwrap_or(0) + p[7].parse::<u64>().unwrap_or(0),
+            // field 12 (1-based): time spent doing I/Os, milliseconds
+            io_ms: p[12].parse::<u64>().unwrap_or(0),
+        });
     }
-    (rd, wr, ops, devs)
+    out
 }
 fn net_totals() -> (u64, u64, Vec<String>) {
     let (mut rx, mut tx) = (0u64, 0u64);
@@ -356,12 +397,35 @@ impl Engine {
         let percents = if self.prev.cpu.len() == cur_cpu.len() && !cur_cpu.is_empty() {
             cpu_percent(&self.prev.cpu, &cur_cpu)
         } else { vec![0.0; cur_cpu.len()] };
-        let (dr, dw, dops, disks) = disk_totals();
+        let disks = disk_stats();
+        let (mut dr, mut dw, mut dops) = (0u64, 0u64, 0u64);
+        for d in &disks {
+            dr += d.sectors_read * 512;
+            dw += d.sectors_written * 512;
+            dops += d.ops;
+        }
         let (rx, tx, ifaces) = net_totals();
         let dt = self.prev.at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(1.0).max(0.05);
         let rate = |cur: u64, prev: u64| -> f64 {
             if self.prev.at.is_none() { 0.0 } else { cur.saturating_sub(prev) as f64 / dt }
         };
+        // Per-disk busy percentage from /proc/diskstats field 12 (io_ms).
+        let disk_json: Vec<String> = disks.iter().map(|d| {
+            let active: Option<f64> = if self.prev.at.is_some() {
+                self.prev.disk_io.get(&d.name).map(|prev_io| {
+                    let delta = d.io_ms.saturating_sub(*prev_io) as f64;
+                    (delta / (dt * 1000.0) * 100.0).clamp(0.0, 100.0)
+                })
+            } else { None };
+            format!(
+                "{{\"name\":\"{}\",\"model\":\"{}\",\"manufacturer\":\"{}\",\"size\":{},\"removable\":{},\"active_percent\":{}}}",
+                esc(&d.name), esc(&d.model), esc(&d.manufacturer), d.size,
+                d.removable, opt_num(active)
+            )
+        }).collect();
+        let (mem_type, mem_freq) = memory_info();
+        let mem_type_json = mem_type.map(|t| format!("\"{}\"", esc(&t)))
+            .unwrap_or_else(|| "null".into());
         let mem = meminfo();
         let g = |k: &str| *mem.get(k).unwrap_or(&0);
         let (total, avail) = (g("MemTotal"), g("MemAvailable"));
@@ -386,7 +450,7 @@ impl Engine {
         let cores: Vec<String> = percents.iter().skip(1).map(|v| num(*v)).collect();
         let json = format!(
             "{{\"ts\":{},\"version\":\"{}\",\"cpu\":{{\"usage\":{},\"cores\":[{}],\"model\":\"{}\",\"freq_mhz\":{},\"temp\":{},\"power_w\":{},\"voltage\":{},\"pl1_w\":{},\"pl2_w\":{},\"count\":{}}},\
-             \"memory\":{{\"total\":{},\"used\":{},\"available\":{},\"free\":{},\"cached\":{},\"buffers\":{},\"swap_total\":{},\"swap_used\":{}}},\
+             \"memory\":{{\"total\":{},\"used\":{},\"available\":{},\"free\":{},\"cached\":{},\"buffers\":{},\"swap_total\":{},\"swap_used\":{},\"type\":{},\"freq_mhz\":{}}},\
              \"disk\":{{\"read_bps\":{},\"write_bps\":{},\"iops\":{},\"devices\":[{}],\"filesystems\":{}}},\
              \"network\":{{\"down_bps\":{},\"up_bps\":{},\"rx_total\":{},\"tx_total\":{},\"interfaces\":[{}]}},\
              \"gpu\":{},\"sensors\":[{}],\"battery\":{},\"power_w\":{},\"uptime\":{},\"load\":[{},{},{}]}}",
@@ -398,8 +462,9 @@ impl Engine {
             percents.len().saturating_sub(1),
             total, used, avail, g("MemFree"), g("Cached"), g("Buffers"),
             g("SwapTotal"), g("SwapTotal").saturating_sub(g("SwapFree")),
+            mem_type_json, opt_num(mem_freq),
             num(rate(dr, self.prev.disk_read)), num(rate(dw, self.prev.disk_write)),
-            num(rate(dops, self.prev.disk_ops)), disks.join(","), filesystems_json(),
+            num(rate(dops, self.prev.disk_ops)), disk_json.join(","), filesystems_json(),
             num(rate(rx, self.prev.net_rx)), num(rate(tx, self.prev.net_tx)),
             rx, tx, ifaces.join(","),
             gpu_json(), sensor_json.join(","), battery_json(),
@@ -421,6 +486,7 @@ impl Engine {
         if self.history.len() > 180 { self.history.remove(0); }
         self.prev = Counters {
             cpu: cur_cpu, disk_read: dr, disk_write: dw, disk_ops: dops,
+            disk_io: disks.iter().map(|d| (d.name.clone(), d.io_ms)).collect(),
             net_rx: rx, net_tx: tx, at: Some(Instant::now()),
             proc_ticks: std::mem::take(&mut self.prev.proc_ticks),
         };
