@@ -85,7 +85,32 @@ jobs:
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: "AMO Monitor Floating Widget ${{ github.ref_name }} — single-file executables"
+          body: |
+            Native PySide6 floating desktop widget and design gallery for AMO Monitor — **87 designs**
+            (20 Themes, 10 Original Layouts, 36 Layout Lab, 21 single-line Ticker styles).
+
+            ## Install and run (single file, no Python/pip/PySide6 needed)
+
+            1. Download `amo-monitor-widget-linux-amd64` or `amo-monitor-widget-linux-arm64` below for your CPU architecture.
+            2. Make it executable and run it:
+
+            ```bash
+            chmod +x amo-monitor-widget-linux-amd64      # or amo-monitor-widget-linux-arm64
+            ./amo-monitor-widget-linux-amd64
+            ```
+
+            Each file is a self-contained executable with Python and Qt/PySide6 bundled.
+
+            - **Preview mode** works immediately.
+            - **Live mode** connects to the AMO Monitor daemon at `/run/amo-monitor/monitor.sock`
+              (or use `--socket PATH` / `--http URL`) and reconnects automatically.
+            - Open the gallery of all 87 designs with `--gallery`.
+            - Typical desktop Linux (glibc) needs the standard Qt/X11 runtime libraries
+              (EGL/GL, xkbcommon, xcb); see the floating UI README for source install,
+              CLI flags and build instructions.
+
+            `SHA256SUMS` contains checksums for both binaries.
           files: |
             amo-monitor-widget-linux-amd64
             amo-monitor-widget-linux-arm64
