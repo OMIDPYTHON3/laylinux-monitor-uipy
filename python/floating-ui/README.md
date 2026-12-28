@@ -90,10 +90,13 @@ HTTP mode.
   window painted with `QPainter`; **no application name is drawn in the widget
   header** — only the design, status (`ONLINE` / `OFFLINE` / `DEMO`) and
   optional custom name.
-- Drag anywhere on the surface to move; drag any edge or corner to resize
-  (minimum 180 × 24; corner/edge cursor feedback). Manual resizing disables
-  auto-fit so the chosen geometry persists; **Reset size** / `reset_size()`
-  re-enables content-fit.
+- Move the window by dragging with the **right mouse button from anywhere** on
+  the surface (works even on the compact single-line designs) or with the left
+  button from the main area; drag an edge/corner with the left button to resize
+  (minimum 180 × 24; corner/edge cursor feedback). A simple click never opens
+  anything — management stays on the hover overlay buttons, double-click and
+  the tray menu. Manual resizing disables auto-fit so the chosen geometry
+  persists; **Reset size** / `reset_size()` re-enables content-fit.
 - **Content-based sizing** for every design: `WidgetSurface.sizeHint()` /
   `minimumSizeHint()` measure the rendered line with `QFontMetrics`, and panel
   layouts derive their size from the layout plus header font metrics. The window
@@ -107,10 +110,9 @@ HTTP mode.
   window immediately.
 - Opacity is applied with `setWindowOpacity` and persisted.
 - Hover reveals small native overlay controls: **Design Gallery**, **Settings**,
-  **Minimize**, **Hide**.
-- Right-click context menu: Open Design Gallery, Settings, Data Mode
-  (Preview / Live), Click-through, Always on top, Reset widget size, Hide, Quit.
-- Double-click opens the gallery.
+  **Minimize**, **Hide**. These (and double-click → gallery) are the only ways
+  to open management — never a single click on the widget body; the tray menu
+  provides the full data-mode / click-through / top / reset / hide / quit menu.
 - **Single-line tickers** scroll horizontally when narrower than their content
   (soft wrap-around marquee, pauses on hover, wheel horizontal/vertical scroll,
   drag near the bottom edge or with Shift, thin hover scroll indicator). Wide
@@ -281,7 +283,7 @@ python/floating-ui/
 │   └── ticker_styles.py        # 21 definitions
 ├── packaging/
 │   └── amo-monitor-widget.spec # PyInstaller one-file executable build
-└── tests/                      # unittest suite (71 tests, offscreen Qt)
+└── tests/                      # unittest suite (72 tests, offscreen Qt)
 ```
 
 ### Threading & performance
@@ -396,7 +398,7 @@ The suite covers:
 ### Verification results in this environment
 
 - `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -t tests`:
-  **71 tests, OK** (Alpine Linux musl aarch64, Python 3.14, PySide6 6.12.1).
+  **72 tests, OK** (Alpine Linux musl aarch64, Python 3.14, PySide6 6.12.1).
 - Real X11 run under `Xvfb` with the `xcb` platform against
   `target/release/amo-monitor --daemon` on the default
   `/run/amo-monitor/monitor.sock`: widget reached `ONLINE` in ~0.05 s, received

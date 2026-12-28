@@ -368,6 +368,36 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(ctrl2.window.geometry().getRect(), (w.x(), w.y(), w.width(), w.height()))
         self.assertTrue(ctrl2.window.isVisible())
 
+    def test_right_drag_moves_and_single_click_does_nothing(self):
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
+        w = ctrl.window
+        surf = w.surface
+        start = (w.x(), w.y())
+        # Right-drag from the very top edge of the compact ticker must move the
+        # window, even though that band normally means resize.
+        gp0 = QPoint(w.x() + 3, w.y() + 3)
+
+        def ev(typ, local, gp):
+            return QMouseEvent(typ, QPointF(local.x(), local.y()),
+                               QPointF(gp.x(), gp.y()), Qt.MouseButton.RightButton,
+                               Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier)
+
+        surf.mousePressEvent(ev(QEvent.Type.MouseButtonPress, QPoint(3, 3), gp0))
+        self.assertEqual(surf._drag_mode, "move")
+        w._on_drag_moved(QPoint(w.x() + 43, w.y() + 33))
+        surf.mouseReleaseEvent(ev(QEvent.Type.MouseButtonRelease, QPoint(3, 3),
+                                  QPoint(w.x() + 43, w.y() + 33)))
+        self.assertEqual((w.x(), w.y()), (start[0] + 40, start[1] + 30))
+        self.assertFalse(ctrl.gallery.isVisible())
+        # A plain single right-click (no movement) opens nothing.
+        before = (w.x(), w.y())
+        gp = QPoint(w.x() + 5, w.y() + 5)
+        surf.mousePressEvent(ev(QEvent.Type.MouseButtonPress, QPoint(5, 5), gp))
+        surf.mouseReleaseEvent(ev(QEvent.Type.MouseButtonRelease, QPoint(5, 5), gp))
+        self.assertFalse(ctrl.gallery.isVisible())
+        self.assertEqual((w.x(), w.y()), before)
+
     def test_reset_size_fits_measured_content(self):
         ctrl, store = self._new(data_mode="preview",
                                 socket_path=str(self.tmp / "missing.sock"))

@@ -275,8 +275,16 @@ class WidgetSurface(QWidget):
         return Qt.CursorShape.ArrowCursor
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        # Right-button drag moves the window from anywhere on the surface,
+        # including the tiny single-line tickers where resize/scroll zones
+        # leave little room. A simple click never opens management UI.
         if event.button() == Qt.MouseButton.RightButton:
-            self.contextMenuRequested.emit(event.globalPosition().toPoint())
+            gp = event.globalPosition().toPoint()
+            pos = event.position().toPoint()
+            self._press_pos = pos
+            self._press_global = gp
+            self._drag_mode = "move"
+            self.dragStarted.emit(gp)
             event.accept()
             return
         if event.button() != Qt.MouseButton.LeftButton:
