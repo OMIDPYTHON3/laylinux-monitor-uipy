@@ -49,37 +49,39 @@ DEFAULT_TICKER = {
     "status_size": 9.4, "status_pill": True, "status_dot_only": False,
     "capsules": False, "capsule_fill": "surface", "capsule_border": True,
     "underline": False, "centered": False, "short_labels": False,
-    "top_rail": False, "unit_scale": 0.68, "height_hint": 68.0,
+    "top_rail": False, "unit_scale": 0.68, "height_hint": 44.0, "pad_y": 8.0,
 }
 
 TICKER_VARIANTS = {
     "classic": {},
     "pure": {
         "bg": "plain", "border": False, "sep": "none", "group_gap": 22.0, "pad_x": 14.0,
-        "value_size": 12.6, "strong_size": 13.4,
+        "value_size": 12.6, "strong_size": 13.4, "height_hint": 38.0, "pad_y": 6.0,
     },
     "wide": {
         "sep": "dot", "group_gap": 30.0, "inner_gap": 6.0, "pad_x": 18.0,
+        "height_hint": 46.0,
     },
     "ultra-compact": {
         "radius": 12.0, "sep": "dot", "group_gap": 11.0, "pad_x": 10.0,
         "inner_gap": 3.5, "key_size": 8.8, "value_size": 10.4, "strong_size": 11.0,
         "minor_size": 9.4, "model_size": 8.0, "pair_label_size": 7.4,
-        "status_size": 8.2, "short_labels": True, "height_hint": 50.0,
+        "status_size": 8.2, "short_labels": True, "height_hint": 34.0, "pad_y": 5.0,
     },
     "large": {
         "sep": "line", "group_gap": 20.0, "inner_gap": 6.0, "pad_x": 16.0,
         "key_size": 11.4, "value_size": 14.2, "strong_size": 15.2,
         "minor_size": 12.4, "model_size": 10.0, "pair_label_size": 9.2,
-        "status_size": 10.4, "height_hint": 82.0,
+        "status_size": 10.4, "height_hint": 52.0, "pad_y": 10.0,
     },
     "capsules": {
         "bg": "plain", "border": False, "sep": "none", "group_gap": 8.0, "pad_x": 12.0,
         "capsules": True, "capsule_fill": "surface", "capsule_border": True,
-        "inner_gap": 4.0,
+        "inner_gap": 4.0, "height_hint": 42.0, "pad_y": 6.0,
     },
     "underlined": {
         "sep": "none", "group_gap": 19.0, "pad_x": 14.0, "underline": True,
+        "height_hint": 42.0,
     },
     "centered": {
         "sep": "line", "group_gap": 18.0, "centered": True,
@@ -98,12 +100,12 @@ TICKER_VARIANTS = {
     },
     "compact-status": {
         "sep": "dot", "group_gap": 12.0, "pad_x": 11.0, "status_pill": False,
-        "status_size": 8.8, "inner_gap": 4.0,
+        "status_size": 8.8, "inner_gap": 4.0, "height_hint": 36.0, "pad_y": 5.0,
     },
     "only": {
         "bg": "plain", "border": False, "sep": "dot", "group_gap": 21.0,
         "pad_x": 12.0, "status_pill": False, "status_dot_only": True,
-        "status_size": 8.6,
+        "status_size": 8.6, "height_hint": 34.0, "pad_y": 4.0,
     },
     "monochrome": {
         "radius": 12.0, "sep": "line", "group_gap": 16.0,
@@ -138,7 +140,7 @@ INLINE_STYLES = {
     "one-line": {
         "radius": 12.0, "sep": "slash", "group_gap": 15.0, "pad_x": 12.0,
         "inner_gap": 4.5, "value_size": 11.9, "strong_size": 12.5,
-        "height_hint": 58.0,
+        "height_hint": 40.0, "pad_y": 7.0,
     },
     "ultra-compact": {
         "bg": "plain", "border": False, "radius": 10.0, "sep": "dot",
@@ -146,15 +148,15 @@ INLINE_STYLES = {
         "key_size": 8.8, "value_size": 10.4, "strong_size": 11.0,
         "minor_size": 9.4, "model_size": 8.0, "pair_label_size": 7.4,
         "status_size": 8.2, "status_pill": False, "short_labels": True,
-        "height_hint": 48.0,
+        "height_hint": 34.0, "pad_y": 5.0,
     },
     "inline-rail": {
         "radius": 12.0, "sep": "line", "group_gap": 16.0, "top_rail": True,
-        "pad_x": 13.0, "height_hint": 64.0,
+        "pad_x": 13.0, "height_hint": 42.0, "pad_y": 7.0,
     },
     "ticker-strip-lab": {
         "radius": 12.0, "sep": "diamond", "group_gap": 14.0, "pad_x": 13.0,
-        "value_size": 12.2, "strong_size": 12.8, "height_hint": 62.0,
+        "value_size": 12.2, "strong_size": 12.8, "height_hint": 40.0, "pad_y": 7.0,
     },
 }
 
@@ -258,17 +260,24 @@ def build_groups(c: Canvas, st: dict) -> List[Group]:
         status_w = c.status_width(st["status_size"], False, show_sample=True)
         if c.name:
             status_w += 8 + c.text_w(c.name, ms, 600)
+    sp = c.spacing_scale
     for grp in groups:
         if grp.key == "status":
             grp.width = status_w
-            grp.ascent = st["status_size"] + 5
-            grp.descent = 3.0
+            fm = c.fm(st["status_size"], 750)
+            if st["status_pill"] and not st["status_dot_only"]:
+                half = (fm.height() + 7.0) / 2.0
+                grp.ascent = max(fm.ascent(), half)
+                grp.descent = max(fm.descent(), half)
+            else:
+                grp.ascent = max(fm.ascent(), fm.height() / 2.0)
+                grp.descent = max(fm.descent(), fm.height() / 2.0)
             continue
         w = 0.0
         asc = 0.0
         desc = 0.0
         for run in grp.runs:
-            w += run.gap
+            w += run.gap * sp
             if run.value:
                 w += c.value_width(run.text, run.size, run.weight, run.mono, st["unit_scale"])
             else:
@@ -277,7 +286,7 @@ def build_groups(c: Canvas, st: dict) -> List[Group]:
             asc = max(asc, fm.ascent())
             desc = max(desc, fm.descent())
         if st["capsules"]:
-            w += 16.0
+            w += 16.0 * c.padding_scale
         grp.width = w
         grp.ascent = asc
         grp.descent = desc
@@ -311,8 +320,23 @@ def _draw_status_group(c: Canvas, grp: Group, x: float, cy: float, st: dict) -> 
 def line_content_width(c: Canvas, variant: Optional[str], family: str) -> float:
     st = _style_for(variant, family)
     groups = build_groups(c, st)
-    total = sum(g.width for g in groups) + st["group_gap"] * (len(groups) - 1)
-    return total + st["pad_x"] * 2
+    total = sum(g.width for g in groups) + st["group_gap"] * c.spacing_scale * (len(groups) - 1)
+    return total + st["pad_x"] * c.padding_scale * 2
+
+
+def line_content_height(c: Canvas, variant: Optional[str], family: str) -> float:
+    """Compact natural height of the single-row line from measured font metrics."""
+    st = _style_for(variant, family)
+    groups = build_groups(c, st)
+    row_h = max((g.ascent + g.descent for g in groups), default=12.0)
+    if st["capsules"]:
+        row_h += 10.0 * c.padding_scale
+    h = row_h + 2.0 * float(st.get("pad_y", 8.0)) * c.padding_scale
+    if st["top_rail"]:
+        h += 3.0
+    if st["underline"]:
+        h += 4.0
+    return float(max(24.0, round(h)))
 
 
 def draw_line(c: Canvas, variant: Optional[str], family: str) -> float:
@@ -343,14 +367,16 @@ def draw_line(c: Canvas, variant: Optional[str], family: str) -> float:
         c.p.restore()
 
     groups = build_groups(c, st)
-    gap = st["group_gap"]
+    sp = c.spacing_scale
+    pad_x = st["pad_x"] * c.padding_scale
+    gap = st["group_gap"] * sp
     total = sum(g.width for g in groups) + gap * (len(groups) - 1)
-    content_w = total + st["pad_x"] * 2
-    avail = c.w - st["pad_x"] * 2
+    content_w = total + pad_x * 2
+    avail = c.w - pad_x * 2
     if st["centered"] and total <= avail:
         start = c.x + (c.w - total) / 2.0
     else:
-        start = c.x + st["pad_x"] - c.scroll_x
+        start = c.x + pad_x - c.scroll_x
     cy = c.y + c.h / 2.0
     sep = st["sep"]
 
@@ -361,16 +387,17 @@ def draw_line(c: Canvas, variant: Optional[str], family: str) -> float:
             _draw_status_group(c, grp, gx, cy, st)
         else:
             if st["capsules"]:
-                pad_v = 5.0
-                gh = max(grp.ascent + grp.descent + pad_v * 2, 26.0)
-                rect = QRectF(gx - 8.0, cy - gh / 2.0, grp.width, gh)
+                pad_v = 5.0 * c.padding_scale
+                cap_pad = 8.0 * c.padding_scale
+                gh = max(grp.ascent + grp.descent + pad_v * 2, 26.0 * c.padding_scale)
+                rect = QRectF(gx - cap_pad, cy - gh / 2.0, grp.width, gh)
                 c.round_rect(rect, min(10.0, gh / 2.0), with_alpha(c.col(st["capsule_fill"]), 0.86),
                              with_alpha(c.col("border"), 0.75) if st["capsule_border"] else None,
                              1.0)
             base = cy + (grp.ascent - grp.descent) / 2.0
-            rx = gx + (8.0 if st["capsules"] else 0.0)
+            rx = gx + ((8.0 * c.padding_scale) if st["capsules"] else 0.0)
             for run in grp.runs:
-                rx += run.gap
+                rx += run.gap * sp
                 rx += _draw_run(c, run, rx, base, st["unit_scale"])
             if st["underline"]:
                 uy = cy + (grp.ascent + grp.descent) / 2.0 + 4.0

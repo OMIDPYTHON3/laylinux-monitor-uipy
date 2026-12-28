@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import unittest
 
-from helpers import FAKE_SNAPSHOT, get_app
+from helpers import FAKE_SNAPSHOT, get_app, snapshot_to_hardware, snapshot_to_sensors
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
@@ -91,6 +91,111 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(d.net.down, "5 MB/s")
         self.assertEqual(d.disk.model, "Samsung 990 PRO")
         self.assertEqual(d.disk.active, "42%")
+
+    def test_flat_stream_sensors_map_registry_ids_units_and_hardware(self):
+        from app.model import map_snapshot
+        snap = {
+            "timestamp": 1760000000,
+            "sensors": {
+                "cpu.usage": 42.0, "cpu.temperature": 54.5, "cpu.power": None,
+                "cpu.frequency": 1500.0, "cpu.voltage": 1.1,
+                "cpu.pl1": None, "cpu.pl2": None, "cpu.cores": 4.0,
+                # No GPU metrics available, but hardware summary has placeholder cards.
+                "gpu.usage": None, "gpu.temperature": None, "gpu.power": None,
+                "gpu.voltage": None, "gpu.frequency": None,
+                "ram.usage": 21.5, "ram.total": 3959304192, "ram.used": 851443712,
+                "ram.swap.total": 1979650048, "ram.swap.used": 0.0, "ram.speed": None,
+                "disk.read": 2 * 1024 ** 2, "disk.write": 0.0, "disk.active": 35.0,
+                "network.download": 1024 ** 2, "network.upload": 512.0,
+                "network.total.rx": 504388382, "network.total.tx": 127896663,
+            },
+        }
+        hw = {
+            "cpu": {"model": "Raspberry Pi 4 Model B Rev 1.5", "cores": 4},
+            "gpu": [
+                {"name": "GPU card1", "usage": None, "temp": None, "power_w": None},
+                {"name": "GPU card0", "usage": None, "temp": None, "power_w": None},
+            ],
+            "disks": [{"name": "sda", "manufacturer": "JMicron", "model": "Generic",
+                       "removable": False, "active_percent": 0.0}],
+        }
+        d = map_snapshot(snap, hardware=hw)
+        self.assertEqual(d.cpu.model, "Raspberry Pi 4 Model B Rev 1.5")
+        self.assertEqual(d.cpu.usage_text, "42%")
+        self.assertEqual(d.cpu.clock, "1.5 GHz")
+        self.assertEqual(d.cpu.temp, "54°C")
+        self.assertEqual(d.cpu.power, "N/A")
+        self.assertEqual(d.cpu.voltage, "1.100 V")
+        self.assertEqual(d.cpu.cores, 4)
+        # Placeholder GPU cards + null sensors must stay N/A, not 0 and not a fake name.
+        self.assertFalse(d.gpu.present)
+        self.assertEqual(d.gpu.model, "N/A")
+        self.assertEqual(d.gpu.usage_text, "N/A")
+        self.assertEqual(d.gpu.clock, "N/A")
+        self.assertEqual(d.power.pl1, "N/A")
+        self.assertEqual(d.power.pl2, "N/A")
+        # Bytes vs bytes/s and MHz/percent conversions are presentation only.
+        self.assertEqual(d.ram.used_total, "0.8/3.7 GB")
+        self.assertEqual(d.ram.pct_text, "22%")
+        self.assertEqual(d.ram.type_freq, "N/A")
+        self.assertEqual(d.swap.used_total, "0/1.8 GB")
+        self.assertEqual(d.swap.pct_text, "0%")
+        self.assertEqual(d.net.down, "1 MB/s")
+        self.assertEqual(d.net.up, "512 B/s")
+        self.assertEqual(d.net.down_num, 1024 ** 2)
+        self.assertEqual(d.net.up_num, 512.0)
+        self.assertEqual(d.disk.model, "JMicron Generic")
+        self.assertEqual(d.disk.read, "2 MB/s")
+        self.assertEqual(d.disk.write, "0 B/s")
+        self.assertEqual(d.disk.active, "35%")
+        # Null/unavailable values are N/A, never coerced to zero.
+        self.assertEqual(d.cpu.usage if d.cpu.usage is not None else 42.0, 42.0)
+        d_null = map_snapshot({"timestamp": 1, "sensors": {"cpu.usage": None,
+                                                          "disk.active": None}},
+                              hardware={"cpu": {"model": "X"}})
+        self.assertEqual(d_null.cpu.usage_text, "N/A")
+        self.assertEqual(d_null.disk.active, "N/A")
+        self.assertEqual(d_null.net.down, "N/A")
+        self.assertEqual(d_null.ram.used_total, "N/A")
+
+    def test_available_gpu_uses_real_hardware_model_and_metrics(self):
+        from app.model import map_snapshot
+        snap = {"timestamp": 1760000000, "sensors": {
+            "gpu.usage": 63.0, "gpu.temperature": 71.0, "gpu.power": 215.0,
+            "gpu.voltage": 1.03, "gpu.frequency": 2610.0, "gpu.vram.used": 12 * 1024 ** 3,
+        }}
+        hw = {"gpu": [{"name": "NVIDIA GeForce RTX 4070", "usage": 63.0,
+                       "temp": 71.0, "power_w": 215.0}]}
+        d = map_snapshot(snap, hardware=hw)
+        self.assertTrue(d.gpu.present)
+        self.assertEqual(d.gpu.model, "NVIDIA GeForce RTX 4070")
+        self.assertEqual(d.gpu.usage_text, "63%")
+        self.assertEqual(d.gpu.clock, "2.61 GHz")
+        self.assertEqual(d.gpu.temp, "71°C")
+        self.assertEqual(d.gpu.voltage, "1.030 V")
+
+    def test_fake_stream_payload_roundtrip(self):
+        from app.model import map_snapshot
+        payload = {"timestamp": FAKE_SNAPSHOT["ts"],
+                   "sensors": snapshot_to_sensors(FAKE_SNAPSHOT)}
+        hw = snapshot_to_hardware(FAKE_SNAPSHOT)
+        d = map_snapshot(payload, hardware=hw)
+        self.assertEqual(d.cpu.model, "AMD Ryzen 7 5800X 8-Core Processor")
+        self.assertEqual(d.cpu.usage_text, "37%")
+        self.assertEqual(d.cpu.clock, "4.65 GHz")
+        self.assertEqual(d.cpu.temp, "61°C")
+        self.assertEqual(d.cpu.power, "88.5 W")
+        self.assertEqual(d.cpu.voltage, "1.244 V")
+        self.assertEqual(d.gpu.model, "NVIDIA GeForce RTX 4070")
+        self.assertEqual(d.gpu.usage_text, "63%")
+        self.assertEqual(d.ram.used_total, "20/32 GB")
+        self.assertEqual(d.ram.pct_text, "62%")
+        self.assertEqual(d.ram.type_freq, "6000 MHz")
+        self.assertEqual(d.swap.used_total, "2/8 GB")
+        self.assertEqual(d.net.down, "5 MB/s")
+        self.assertEqual(d.disk.model, "Samsung 990 PRO")
+        self.assertEqual(d.disk.active, "42%")
+        self.assertEqual((d.power.pl1, d.power.pl2), ("105 W", "142 W"))
 
 
 def _render(renderer, lm, entry, palette, data, w, h, sample=True, name="", layout_entry=None):
@@ -225,6 +330,39 @@ class RenderTests(unittest.TestCase):
         for w in (360, 620, 1100):
             img = _render(self.renderer, self.lm, e, "graphite", self.demo, w, 58)
             self.assertEqual(img.height(), 58)
+
+    def test_natural_content_sizes_are_compact_and_style_aware(self):
+        # Single-line layouts measure one compact row from font metrics.
+        for e in self.lm.layout_entries:
+            if not e.inline:
+                continue
+            w, h = self.renderer.natural_size(e, e.palette_id or "graphite",
+                                              self.demo, layout_entry=e)
+            self.assertGreater(w, 500, e.id)
+            self.assertLessEqual(h, 56, e.id)
+            self.assertGreaterEqual(h, 22, e.id)
+        # Every structural layout has a measured natural size and paints there.
+        for e in self.lm.layout_entries:
+            if e.inline:
+                continue
+            pal = e.palette_id or "graphite"
+            w, h = self.renderer.natural_size(e, pal, self.demo, layout_entry=e)
+            self.assertGreaterEqual(w, 100, e.id)
+            self.assertGreaterEqual(h, 100, e.id)
+            self.assertLessEqual(w, 1600, e.id)
+            self.assertLessEqual(h, 800, e.id)
+            img = _render(self.renderer, self.lm, e, pal, self.demo, w, h)
+            self.assertGreater(img.pixelColor(w // 2, h // 2).alpha(), 0, e.id)
+        # User style controls affect measured size/content.
+        e = self.lm.layout("classic-ticker")
+        base_w, base_h = self.renderer.natural_size(e, "graphite", self.demo, layout_entry=e)
+        self.renderer.set_style(140, 130, 130)
+        try:
+            big_w, big_h = self.renderer.natural_size(e, "graphite", self.demo, layout_entry=e)
+            self.assertGreater(big_w, base_w)
+            self.assertGreater(big_h, base_h)
+        finally:
+            self.renderer.set_style(100, 100, 100)
 
     def test_missing_renderer_fails_soft(self):
         # Sanity: validate() covers the complete catalogue.

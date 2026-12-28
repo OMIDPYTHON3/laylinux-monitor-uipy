@@ -88,7 +88,8 @@ class Canvas:
     def __init__(self, painter: QPainter, rect: QRectF, palette: dict, theme_id: str,
                  theme_manager, data: DesignData, name: str = "", sample: bool = False,
                  thumb: bool = False, scroll_x: float = 0.0, radius: float = 16.0,
-                 entry_id: str = "") -> None:
+                 entry_id: str = "", font_scale: float = 1.0,
+                 spacing_scale: float = 1.0, padding_scale: float = 1.0) -> None:
         self.p = painter
         self.rect = QRectF(rect)
         self.x = self.rect.x()
@@ -105,6 +106,9 @@ class Canvas:
         self.scroll_x = float(scroll_x or 0.0)
         self.radius = float(radius)
         self.entry_id = entry_id
+        self.font_scale = max(0.5, min(2.5, float(font_scale)))
+        self.spacing_scale = max(0.4, min(2.5, float(spacing_scale)))
+        self.padding_scale = max(0.4, min(2.5, float(padding_scale)))
         self._fm_cache = {}
 
     # ---- colors & fonts -------------------------------------------------
@@ -114,7 +118,7 @@ class Canvas:
         return qcolor(value, alpha)
 
     def font(self, size: float, weight: int = 500, mono: bool = False) -> QFont:
-        return self.tm.font(self.theme_id, size, weight, mono)
+        return self.tm.font(self.theme_id, max(6.0, size * self.font_scale), weight, mono)
 
     def fm(self, size: float, weight: int = 500, mono: bool = False) -> QFontMetricsF:
         key = (round(size, 2), int(weight), bool(mono))
@@ -462,19 +466,28 @@ class Canvas:
         self.dot(r.right() - 3.5, y, 3.0, color)
 
     # ---- status & headers ----------------------------------------------
+    def status_label(self) -> str:
+        """Preview data is always clearly labelled DEMO, never ONLINE."""
+        return "DEMO" if self.sample else self.d.status
+
     def status_color(self) -> QColor:
+        if self.sample:
+            return self.col("accent2")
         return self.col("good") if self.d.online else self.col("#ff7a6b")
 
     def status(self, x: float, cy: float, size: float = 9.6, pill: bool = True,
                show_sample: bool = True, dot_only: bool = False,
                label_override: Optional[str] = None) -> float:
-        """Draw ONLINE/OFFLINE status. Returns total width consumed."""
-        label = label_override or self.d.status
+        """Draw ONLINE/OFFLINE/DEMO status. Returns total width consumed."""
+        label = label_override or self.status_label()
         col = self.status_color()
         fsize = size
         weight = 750
+        fm = self.fm(fsize, weight)
+        fh = fm.height()
         tw = self.text_w(label, fsize, weight)
-        dot_r = max(2.4, fsize * 0.30)
+        dot_r = max(2.2, fh * 0.17)
+        baseline = cy + (fm.ascent() - fm.descent()) / 2.0
         if dot_only:
             if pill:
                 self.dot(x + dot_r + 2, cy, dot_r, col)
@@ -482,48 +495,30 @@ class Canvas:
             self.dot(x + dot_r, cy, dot_r, col)
             return dot_r * 2
         if pill:
-            pad_x = max(7.0, fsize * 0.72)
-            h = fsize + 11.0
-            w = pad_x * 2 + dot_r * 2 + 6 + tw
+            pad_x = max(5.0, fh * 0.36)
+            h = fh + 6.0
+            w = pad_x * 2 + dot_r * 2 + 5 + tw
             r = QRectF(x, cy - h / 2.0, w, h)
             self.round_rect(r, h / 2.0, with_alpha(col, 0.13), with_alpha(col, 0.34), 1.0)
             self.dot(x + pad_x + dot_r, cy, dot_r, col)
-            self.text_bl(x + pad_x + dot_r * 2 + 6, cy + fsize * 0.35, label, fsize,
-                         col, weight)
+            self.text_bl(x + pad_x + dot_r * 2 + 5, baseline, label, fsize, col, weight)
             x += w
         else:
             self.dot(x + dot_r, cy, dot_r, col)
-            w = dot_r * 2 + 5 + tw
-            self.text_bl(x + dot_r * 2 + 5, cy + fsize * 0.35, label, fsize, col, weight)
+            w = dot_r * 2 + 4 + tw
+            self.text_bl(x + dot_r * 2 + 4, baseline, label, fsize, col, weight)
             x += w
-        if show_sample and self.sample:
-            x += 6
-            tag = "SAMPLE"
-            tsz = max(7.2, fsize * 0.72)
-            tw2 = self.text_w(tag, tsz, 700)
-            pad = 5.0
-            h2 = tsz + 7.0
-            r2 = QRectF(x, cy - h2 / 2.0, tw2 + pad * 2, h2)
-            self.round_rect(r2, h2 / 2.0, self.col("surface2", 0.85),
-                            self.col("border", 0.9), 1.0)
-            self.text(QRectF(x, cy - h2 / 2.0, tw2 + pad * 2, h2), tag, tsz,
-                      "muted", 700, align=ALIGN_CENTER)
-            x += r2.width()
         return x
 
     def status_width(self, size: float = 9.6, pill: bool = True, show_sample: bool = True) -> float:
-        label = self.d.status
+        label = self.status_label()
+        fm = self.fm(size, 750)
+        fh = fm.height()
         tw = self.text_w(label, size, 750)
-        dot_r = max(2.4, size * 0.30)
+        dot_r = max(2.2, fh * 0.17)
         if pill:
-            w = max(7.0, size * 0.72) * 2 + dot_r * 2 + 6 + tw
-        else:
-            w = dot_r * 2 + 5 + tw
-        if show_sample and self.sample:
-            tag = "SAMPLE"
-            tsz = max(7.2, size * 0.72)
-            w += 6 + self.text_w(tag, tsz, 700) + 10.0
-        return w
+            return max(5.0, fh * 0.36) * 2 + dot_r * 2 + 5 + tw
+        return dot_r * 2 + 4 + tw
 
     def name_tag(self, x: float, cy: float, size: float = 9.4, max_w: Optional[float] = None) -> float:
         if not self.name:

@@ -8,15 +8,16 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSlider, QSpinBox, QVBoxLayout,
-    QWidget,
+    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu, QPushButton,
+    QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .backend_client import DEFAULT_SOCKET
 from .widget import WidgetSurface
 
-MIN_W = 320
-MIN_H = 48
+MIN_W = 180
+MIN_H = 24
+MAX_H = 16777215
 
 
 class GlyphButton(QAbstractButton):
@@ -121,6 +122,7 @@ class FloatingWindow(QWidget):
     clickThroughToggled = Signal(bool)
     alwaysOnTopToggled = Signal(bool)
     resetSizeRequested = Signal()
+    userResized = Signal()
     quitRequested = Signal()
 
     def __init__(self, renderer, layout_manager, geometry: Optional[tuple] = None,
@@ -128,7 +130,7 @@ class FloatingWindow(QWidget):
         super().__init__(parent)
         self._always_on_top = bool(always_on_top)
         self._click_through = False
-        self._data_mode = "preview"
+        self._data_mode = "live"
         flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
         if self._always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
@@ -144,8 +146,11 @@ class FloatingWindow(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self._layout = lay
         self.surface = WidgetSurface(renderer, layout_manager, self)
         lay.addWidget(self.surface)
+        self.surface.preferredSizeChanged.connect(self._on_preferred_size_changed)
 
         self.controls = WindowControls(self)
         self.controls.hide()
@@ -174,6 +179,19 @@ class FloatingWindow(QWidget):
         self._resize_start_geom: Optional[QRect] = None
         self._resize_edges = Qt.Edge(0)
         self._restoring = False
+
+    # ---- sizing ---------------------------------------------------------
+    def natural_size(self) -> QSize:
+        return self.surface.sizeHint()
+
+    def _on_preferred_size_changed(self, hint: QSize, minimum: QSize) -> None:
+        self.setMinimumSize(max(MIN_W, minimum.width()), max(MIN_H, minimum.height()))
+        if self.surface.is_inline:
+            # Single-line designs stay a compact one-row window; no empty band.
+            self.setMaximumHeight(max(MIN_H, minimum.height()))
+        else:
+            self.setMaximumHeight(MAX_H)
+        self.updateGeometry()
 
     # ---- state setters --------------------------------------------------
     def set_opacity_value(self, opacity: float) -> None:
@@ -247,10 +265,13 @@ class FloatingWindow(QWidget):
             self.move(global_pos - self._drag_offset)
 
     def _on_drag_finished(self) -> None:
+        resized = bool(self._resize_edges)
         self._drag_offset = None
         self._resize_origin = None
         self._resize_start_geom = None
         self._resize_edges = Qt.Edge(0)
+        if resized:
+            self.userResized.emit()
         if self.isVisible():
             self.geometryChanged.emit(self.x(), self.y(), self.width(), self.height())
 
@@ -264,15 +285,17 @@ class FloatingWindow(QWidget):
         base = self._resize_start_geom
         dx = global_pos.x() - origin.x()
         dy = global_pos.y() - origin.y()
+        min_w = max(MIN_W, self.minimumWidth())
+        min_h = max(MIN_H, self.minimumHeight())
         left, top, right, bottom = base.left(), base.top(), base.right(), base.bottom()
         if edges & Qt.Edge.LeftEdge:
-            left = min(base.left() + dx, base.right() - MIN_W + 1)
+            left = min(base.left() + dx, base.right() - min_w + 1)
         if edges & Qt.Edge.RightEdge:
-            right = max(base.right() + dx, base.left() + MIN_W - 1)
+            right = max(base.right() + dx, base.left() + min_w - 1)
         if edges & Qt.Edge.TopEdge:
-            top = min(base.top() + dy, base.bottom() - MIN_H + 1)
+            top = min(base.top() + dy, base.bottom() - min_h + 1)
         if edges & Qt.Edge.BottomEdge:
-            bottom = max(base.bottom() + dy, base.top() + MIN_H - 1)
+            bottom = max(base.bottom() + dy, base.top() + min_h - 1)
         self.setGeometry(left, top, right - left + 1, bottom - top + 1)
 
     # ---- Qt events ------------------------------------------------------
@@ -338,14 +361,19 @@ class FloatingWindow(QWidget):
 
 
 class SettingsDialog(QDialog):
-    """Native settings form for widget, backend and startup preferences."""
+    """Native settings form for widget, backend, startup and diagnostics."""
 
-    def __init__(self, parent, settings: dict, autostart_supported: bool = True) -> None:
+    def __init__(self, parent, settings: dict, autostart_supported: bool = True,
+                 diagnostics: Optional[dict] = None, diagnostics_provider=None,
+                 on_reconnect=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Widget Settings")
         self.setModal(True)
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
         self._autostart_supported = autostart_supported
+        self._diagnostics_provider = diagnostics_provider
+        self._on_reconnect = on_reconnect
+        self._diag: dict = dict(diagnostics or {})
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(12)
@@ -357,7 +385,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(10)
+        form.setVerticalSpacing(8)
 
         # Appearance
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
@@ -374,6 +402,27 @@ class SettingsDialog(QDialog):
         op_box.setLayout(op_row)
         form.addRow("Opacity", op_box)
 
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(70, 180)
+        self.font_spin.setSingleStep(5)
+        self.font_spin.setSuffix(" %")
+        self.font_spin.setValue(int(settings.get("font_size", 100)))
+        form.addRow("Font size", self.font_spin)
+
+        self.spacing_spin = QSpinBox()
+        self.spacing_spin.setRange(50, 200)
+        self.spacing_spin.setSingleStep(5)
+        self.spacing_spin.setSuffix(" %")
+        self.spacing_spin.setValue(int(settings.get("spacing", 100)))
+        form.addRow("Spacing", self.spacing_spin)
+
+        self.padding_spin = QSpinBox()
+        self.padding_spin.setRange(50, 200)
+        self.padding_spin.setSingleStep(5)
+        self.padding_spin.setSuffix(" %")
+        self.padding_spin.setValue(int(settings.get("padding", 100)))
+        form.addRow("Padding", self.padding_spin)
+
         self.top_check = QCheckBox("Keep widget above other windows")
         self.top_check.setChecked(bool(settings.get("always_on_top", True)))
         form.addRow("Always on top", self.top_check)
@@ -384,9 +433,10 @@ class SettingsDialog(QDialog):
 
         # Data
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Preview (sample data)", "preview")
-        self.mode_combo.addItem("Live backend", "live")
-        self.mode_combo.setCurrentIndex(1 if settings.get("data_mode") == "live" else 0)
+        self.mode_combo.addItem("Live backend (streaming)", "live")
+        self.mode_combo.addItem("Preview (DEMO sample data)", "preview")
+        idx = self.mode_combo.findData(settings.get("data_mode", "live"))
+        self.mode_combo.setCurrentIndex(max(0, idx))
         form.addRow("Data source", self.mode_combo)
 
         self.refresh_spin = QSpinBox()
@@ -394,14 +444,14 @@ class SettingsDialog(QDialog):
         self.refresh_spin.setSingleStep(250)
         self.refresh_spin.setSuffix(" ms")
         self.refresh_spin.setValue(int(settings.get("refresh_interval_ms", 1000)))
-        form.addRow("Refresh interval", self.refresh_spin)
+        form.addRow("Stream interval", self.refresh_spin)
 
         self.socket_edit = QLineEdit(str(settings.get("socket_path") or DEFAULT_SOCKET))
         self.socket_edit.setPlaceholderText(DEFAULT_SOCKET)
         form.addRow("Unix socket", self.socket_edit)
 
         self.http_edit = QLineEdit(str(settings.get("http_url") or ""))
-        self.http_edit.setPlaceholderText("Optional — e.g. http://127.0.0.1:8787 (overrides socket)")
+        self.http_edit.setPlaceholderText("Optional — e.g. http://127.0.0.1:8787 (polling fallback)")
         form.addRow("HTTP endpoint", self.http_edit)
 
         self.api_edit = QLineEdit(str(settings.get("api_key") or ""))
@@ -418,8 +468,46 @@ class SettingsDialog(QDialog):
         form.addRow("Startup", self.startup_check)
         root.addLayout(form)
 
-        hint = QLabel("Preview values are sample data only and are never mixed into live monitoring. "
-                      "Live mode polls the existing AMO Monitor backend.")
+        # Diagnostics (only shown here in Settings, never inside the compact widget)
+        diag_box = QGroupBox("Diagnostics")
+        grid = QGridLayout(diag_box)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(5)
+        self.diag_labels: dict = {}
+        rows = [
+            ("socket_path", "Socket path"),
+            ("status", "Connection status"),
+            ("last_update", "Last successful update"),
+            ("interval_ms", "Snapshot interval"),
+            ("snapshot_count", "Snapshots received"),
+            ("last_error", "Last error"),
+            ("reconnection", "Reconnection"),
+        ]
+        for row, (key, label) in enumerate(rows):
+            cap = QLabel(label)
+            cap.setObjectName("diagCaption")
+            val = QLabel("—")
+            val.setObjectName("diagValue")
+            val.setWordWrap(key == "last_error")
+            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            grid.addWidget(cap, row, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            grid.addWidget(val, row, 1)
+            self.diag_labels[key] = val
+        self.reconnect_btn = QPushButton("Reconnect")
+        self.reconnect_btn.setObjectName("ghostButton")
+        self.reconnect_btn.clicked.connect(self._reconnect_clicked)
+        grid.addWidget(self.reconnect_btn, len(rows), 1, Qt.AlignmentFlag.AlignLeft)
+        root.addWidget(diag_box)
+        self.set_diagnostics(self._diag)
+        self._diag_timer = QTimer(self)
+        self._diag_timer.setInterval(500)
+        self._diag_timer.timeout.connect(self._poll_diagnostics)
+        self._diag_timer.start()
+
+        hint = QLabel("Preview values are DEMO sample data only and are never mixed into live "
+                      "monitoring. Live mode streams newline-delimited JSON from the existing "
+                      "AMO Monitor backend over its Unix socket.")
         hint.setWordWrap(True)
         hint.setObjectName("dialogHint")
         root.addWidget(hint)
@@ -433,9 +521,46 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+    # ---- diagnostics ----------------------------------------------------
+    def set_diagnostics(self, diag: dict) -> None:
+        self._diag = dict(diag or {})
+        d = self._diag
+        mapping = {
+            "socket_path": str(d.get("socket_path") or DEFAULT_SOCKET),
+            "status": str(d.get("status") or "OFFLINE"),
+            "last_update": str(d.get("last_update") or "never"),
+            "interval_ms": f"{int(d.get('interval_ms', 1000))} ms",
+            "snapshot_count": str(int(d.get("snapshot_count", 0))),
+            "last_error": str(d.get("last_error") or "—"),
+            "reconnection": str(d.get("reconnection") or "idle"),
+        }
+        for key, text in mapping.items():
+            lbl = self.diag_labels.get(key)
+            if lbl is not None:
+                lbl.setText(text)
+        self.reconnect_btn.setEnabled(True)
+
+    def _poll_diagnostics(self) -> None:
+        if self._diagnostics_provider is not None:
+            try:
+                self.set_diagnostics(self._diagnostics_provider())
+            except Exception:
+                pass
+
+    def _reconnect_clicked(self) -> None:
+        if self._on_reconnect is not None:
+            try:
+                self._on_reconnect()
+            except Exception:
+                pass
+        self._poll_diagnostics()
+
     def values(self) -> dict:
         return {
             "opacity": self.opacity_slider.value() / 100.0,
+            "font_size": int(self.font_spin.value()),
+            "spacing": int(self.spacing_spin.value()),
+            "padding": int(self.padding_spin.value()),
             "always_on_top": self.top_check.isChecked(),
             "click_through": self.click_check.isChecked(),
             "data_mode": self.mode_combo.currentData(),

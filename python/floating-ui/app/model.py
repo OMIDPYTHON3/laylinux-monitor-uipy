@@ -251,13 +251,185 @@ class DesignData:
         return self.status == "ONLINE"
 
 
-def map_snapshot(snap: Optional[dict], online: bool = True) -> DesignData:
-    """Map a raw SDK snapshot to display-ready values.
+def _num_map(sensors: dict, key: str) -> Optional[float]:
+    value = sensors.get(key)
+    return float(value) if is_num(value) else None
 
-    Missing or null fields become ``N/A``; nothing is fabricated.
+
+def _hardware_cpu_model(hardware: Optional[dict]) -> str:
+    if not isinstance(hardware, dict):
+        return NA
+    cpu = hardware.get("cpu")
+    if isinstance(cpu, dict):
+        model = str(cpu.get("model") or "").strip()
+        if model:
+            return model
+    system = hardware.get("system")
+    if isinstance(system, dict):
+        model = str(system.get("cpu_model") or "").strip()
+        if model:
+            return model
+    return NA
+
+
+def _hardware_gpu_model(hardware: Optional[dict]) -> str:
+    """Return a real GPU model only; placeholder 'GPU cardN' entries are ignored."""
+    if not isinstance(hardware, dict):
+        return NA
+    gpus = hardware.get("gpu")
+    if not isinstance(gpus, list):
+        return NA
+    for gpu in gpus:
+        if not isinstance(gpu, dict):
+            continue
+        name = str(gpu.get("name") or "").strip()
+        if not name or re.match(r"^GPU\s*card\d*$", name, re.I):
+            continue
+        # Require at least one real hardware attribute besides the placeholder name.
+        has_real = any(is_num(gpu.get(k)) for k in (
+            "usage", "temp", "power_w", "voltage", "freq_mhz", "vram_total",
+            "vram_used", "hotspot", "fan_rpm",
+        ))
+        if has_real:
+            return name
+    return NA
+
+
+def _hardware_disk(hardware: Optional[dict]) -> str:
+    if not isinstance(hardware, dict):
+        return NA
+    disks = hardware.get("disks")
+    if not isinstance(disks, list):
+        return NA
+    real = [d for d in disks if isinstance(d, dict)]
+    if not real:
+        return NA
+    dev = next((d for d in real if not d.get("removable")), real[0])
+    return combine_disk(dev)
+
+
+def _map_stream(snap: dict, sensors: dict, hardware: Optional[dict] = None) -> DesignData:
+    """Map the flat ``{id: value|null}`` registry map from ``stream``/``get``."""
+    cpu_usage = _num_map(sensors, "cpu.usage")
+    cpu_freq = _num_map(sensors, "cpu.frequency")
+    cpu_temp = _num_map(sensors, "cpu.temperature")
+    cpu_power = _num_map(sensors, "cpu.power")
+    cpu_volt = _num_map(sensors, "cpu.voltage")
+    cpu_cores = _num_map(sensors, "cpu.cores")
+    if cpu_cores is None and isinstance(hardware, dict):
+        hc = hardware.get("cpu")
+        if isinstance(hc, dict) and is_num(hc.get("cores")):
+            cpu_cores = float(hc["cores"])
+
+    cpu_model = _hardware_cpu_model(hardware)
+
+    gpu_keys = ("usage", "temperature", "hotspot", "power", "voltage", "frequency",
+                "vram.used", "vram.total", "fan")
+    prefix = "gpu."
+    if not any(k in sensors for k in (prefix + x for x in gpu_keys)):
+        if any(("gpu0." + x) in sensors for x in gpu_keys):
+            prefix = "gpu0."
+    gpu_raw = {k: _num_map(sensors, prefix + k) for k in gpu_keys}
+    has_gpu = any(v is not None for v in gpu_raw.values())
+    gpu_model = _hardware_gpu_model(hardware) if has_gpu else NA
+
+    ram_total = _num_map(sensors, "ram.total")
+    ram_used = _num_map(sensors, "ram.used")
+    ram_usage = _num_map(sensors, "ram.usage")
+    if ram_usage is None:
+        ram_usage = pct_of(ram_used, ram_total)
+    ram_speed = _num_map(sensors, "ram.speed")
+    type_freq = f"{int(round(ram_speed))} MHz" if ram_speed is not None else NA
+
+    swap_total = _num_map(sensors, "ram.swap.total")
+    swap_used = _num_map(sensors, "ram.swap.used")
+    swap_pct = pct_of(swap_used, swap_total)
+
+    net_down = _num_map(sensors, "network.download")
+    net_up = _num_map(sensors, "network.upload")
+
+    disk_read = _num_map(sensors, "disk.read")
+    disk_write = _num_map(sensors, "disk.write")
+    disk_active = _num_map(sensors, "disk.active")
+    disk_model = _hardware_disk(hardware)
+
+    ts = snap.get("timestamp")
+    if ts is None:
+        ts = snap.get("ts")
+    return DesignData(
+        status="ONLINE",
+        updated_label=time_label(ts),
+        updated_ts=ts,
+        cpu=CpuData(
+            model=cpu_model,
+            model_short=short_cpu_model(cpu_model) if cpu_model != NA else NA,
+            usage=cpu_usage,
+            usage_pct=clamp(cpu_usage),
+            usage_text=fmt_pct(cpu_usage),
+            clock=fmt_ghz(cpu_freq),
+            temp=fmt_temp(cpu_temp),
+            power=fmt_power(cpu_power),
+            voltage=fmt_volt(cpu_volt),
+            cores=int(cpu_cores) if cpu_cores is not None else None,
+        ),
+        gpu=GpuData(
+            present=has_gpu,
+            model=gpu_model,
+            model_short=short_gpu_model(gpu_model) if gpu_model != NA else NA,
+            usage_pct=clamp(gpu_raw["usage"]) if has_gpu else 0.0,
+            usage_text=fmt_pct(gpu_raw["usage"]) if has_gpu else NA,
+            clock=fmt_ghz(gpu_raw["frequency"]) if has_gpu else NA,
+            temp=fmt_temp(gpu_raw["temperature"]) if has_gpu else NA,
+            power=fmt_power(gpu_raw["power"]) if has_gpu else NA,
+            voltage=fmt_volt(gpu_raw["voltage"]) if has_gpu else NA,
+        ),
+        ram=RamData(
+            used_total=fmt_used_total(ram_used, ram_total),
+            pct_value=clamp(ram_usage),
+            pct_text=fmt_pct(ram_usage),
+            type_freq=type_freq,
+        ),
+        swap=SwapData(
+            used_total=fmt_used_total(swap_used, swap_total),
+            pct_value=clamp(swap_pct),
+            pct_text=fmt_pct(swap_pct),
+        ),
+        net=NetData(
+            up=fmt_rate(net_up),
+            down=fmt_rate(net_down),
+            up_num=net_up,
+            down_num=net_down,
+        ),
+        disk=DiskData(
+            model=disk_model,
+            model_short=truncate(disk_model, 24),
+            active=fmt_pct(disk_active),
+            active_pct=clamp(disk_active),
+            read=fmt_rate(disk_read),
+            write=fmt_rate(disk_write),
+        ),
+        power=PowerData(
+            pl1=fmt_power(_num_map(sensors, "cpu.pl1")),
+            pl2=fmt_power(_num_map(sensors, "cpu.pl2")),
+        ),
+    )
+
+
+def map_snapshot(snap: Optional[dict], online: bool = True,
+                 hardware: Optional[dict] = None) -> DesignData:
+    """Map a raw stream/registry payload or legacy snapshot to display values.
+
+    The live Unix-socket stream yields ``{"timestamp": ..., "sensors": {id: value}}``;
+    those registry IDs are mapped directly.  Missing or null fields become ``N/A``;
+    nothing is fabricated.  ``hardware`` supplies model names from the existing
+    hardware API and is optional.
     """
     if not isinstance(snap, dict) or not online:
         return _offline_data()
+
+    sensors = snap.get("sensors")
+    if isinstance(sensors, dict):
+        return _map_stream(snap, sensors, hardware)
 
     cpu = snap.get("cpu") or {}
     mem = snap.get("memory") or {}
@@ -271,7 +443,7 @@ def map_snapshot(snap: Optional[dict], online: bool = True) -> DesignData:
         dev = devices[0] if isinstance(devices[0], dict) else {}
 
     has_gpu = bool(gpus)
-    cpu_model = str(cpu.get("model") or "").strip() or NA
+    cpu_model = str(cpu.get("model") or "").strip() or _hardware_cpu_model(hardware)
     gpu_model = (str(gpu.get("name") or "").strip() or NA) if has_gpu else NA
 
     ram_pct = pct_of(mem.get("used"), mem.get("total"))
@@ -285,7 +457,7 @@ def map_snapshot(snap: Optional[dict], online: bool = True) -> DesignData:
         type_parts.append(f"{int(round(float(mem_freq)))} MHz")
     type_freq = " ".join(type_parts) if type_parts else NA
 
-    disk_model = combine_disk(dev) if dev else NA
+    disk_model = combine_disk(dev) if dev else _hardware_disk(hardware)
     if not isinstance(dev, dict):
         dev = {}
 
@@ -402,3 +574,9 @@ def demo_snapshot() -> dict:
 
 def demo_data() -> DesignData:
     return map_snapshot(demo_snapshot(), online=True)
+
+
+def map_stream_snapshot(snap: Optional[dict], online: bool = True,
+                        hardware: Optional[dict] = None) -> DesignData:
+    """Explicit alias used by the streaming worker path."""
+    return map_snapshot(snap, online=online, hardware=hardware)

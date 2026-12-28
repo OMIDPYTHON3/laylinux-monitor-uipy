@@ -385,7 +385,7 @@ class GalleryWindow(QWidget):
         self.selected_layout = "classic-ticker"
         self.custom_names: Dict[str, str] = {}
         self.favorites: List[str] = []
-        self.data_mode = "preview"
+        self.data_mode = "live"
         self.live_data: DesignData = offline_data()
         self.connected = False
         self.last_error = ""
@@ -456,7 +456,7 @@ class GalleryWindow(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             self.mode_group.addButton(b)
             b.clicked.connect(lambda checked=False, m=mode: self.dataModeRequested.emit(m))
-        self.preview_btn.setChecked(True)
+        self.live_btn.setChecked(True)
         mode_row = QHBoxLayout()
         mode_row.setSpacing(0)
         mode_row.addWidget(self.preview_btn)
@@ -716,7 +716,8 @@ class GalleryWindow(QWidget):
         if layout.inline:
             lw, lh = min(430.0, float(lw)), max(48.0, min(float(lh), 76.0))
         key = (entry.id, palette, layout.id, gen, lw, lh, custom, self.data_mode,
-               self.connected if self.data_mode == "live" else True)
+               self.connected if self.data_mode == "live" else True,
+               getattr(self.renderer, "style_key", (100, 100, 100)))
         cached = self._thumb_cache.get(key)
         if cached is not None:
             return cached
@@ -780,6 +781,11 @@ class GalleryWindow(QWidget):
         self.last_error = last_error
         self.preview_btn.setChecked(data_mode == "preview")
         self.live_btn.setChecked(data_mode == "live")
+        self._style_key = getattr(self.renderer, "style_key", (100, 100, 100))
+        if getattr(self, "_last_style_key", None) != self._style_key:
+            self._last_style_key = self._style_key
+            self._thumb_cache.clear()
+            self._scroll_timer.start()
         if mode_changed:
             self._generation += 1
             self._thumb_cache.clear()
@@ -859,7 +865,7 @@ class GalleryWindow(QWidget):
             info = (f"Layout combines with any theme; currently “{theme_name}”. "
                     f"Preview uses sample data, live mode reads the backend.")
         if sample:
-            info += " Preview pane shows sample data."
+            info += " Preview pane shows DEMO sample data."
         elif self.connected:
             info += f" Live backend connected · updated {data.updated_label}."
         else:

@@ -29,8 +29,11 @@ class SettingsTests(unittest.TestCase):
             st.load()
             self.assertEqual(st.data["selected_theme"], "graphite")
             self.assertEqual(st.data["selected_layout"], "classic-ticker")
-            self.assertEqual(st.data["data_mode"], "preview")
+            self.assertEqual(st.data["data_mode"], "live")
             self.assertEqual(st.data["refresh_interval_ms"], 1000)
+            self.assertTrue(st.data["window_auto_fit"])
+            self.assertEqual((st.data["font_size"], st.data["spacing"], st.data["padding"]),
+                             (100, 100, 100))
             self.assertTrue(st.data["always_on_top"])
             self.assertFalse(st.data["click_through"])
             self.assertTrue(st.data["window_visible"])
@@ -72,10 +75,11 @@ class SettingsTests(unittest.TestCase):
             }), encoding="utf-8")
             st.load()
             self.assertEqual(st.data["opacity"], 1.0)
-            self.assertEqual(st.data["window_width"], 320)
+            self.assertEqual(st.data["window_width"], 180)
             self.assertEqual(st.data["window_height"], 3000)
             self.assertEqual(st.data["refresh_interval_ms"], 250)
-            self.assertEqual(st.data["data_mode"], "preview")
+            self.assertEqual(st.data["data_mode"], "live")
+            self.assertEqual(st.data["font_size"], 100)
             self.assertEqual(st.data["selected_theme"], "graphite")
             self.assertEqual(st.data["favorites"], ["a"])
             self.assertEqual(st.data["custom_names"], {"z": "Zed"})
@@ -166,8 +170,9 @@ class ControllerTests(unittest.TestCase):
         self.addCleanup(lambda: ctrl.shutdown(app_quit=False))
         return ctrl, store
 
-    def test_preview_defaults_and_widget_properties(self):
-        ctrl, store = self._new()
+    def test_preview_mode_and_widget_properties(self):
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
         w = ctrl.window
         self.assertTrue(w.isVisible())
         self.assertEqual(w.surface.entry.id, "classic-ticker")
@@ -175,6 +180,7 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(w.surface.sample)
         self.assertEqual(w.surface.data.status, "ONLINE")
         self.assertEqual(w.surface.data.cpu.model, "i5-12400")
+        self.assertEqual(w.surface.status_label(), "DEMO")
         flags = w.windowFlags()
         self.assertTrue(flags & Qt.WindowType.FramelessWindowHint)
         self.assertTrue(flags & Qt.WindowType.WindowStaysOnTopHint)
@@ -186,9 +192,30 @@ class ControllerTests(unittest.TestCase):
         for f in src_parts:
             self.assertNotIn("AMO Monitor", f.read_text(encoding="utf-8"), str(f))
         self.assertEqual(ctrl.worker.isRunning(), True)
-        self.assertFalse(ctrl.worker.is_active())  # preview does not poll backend
+        self.assertFalse(ctrl.worker.is_active())  # preview does not touch backend
         ctrl.shutdown(app_quit=False)
         self.assertFalse(ctrl.worker.isRunning())
+
+    def test_default_mode_is_live_and_honest_when_backend_unavailable(self):
+        ctrl, store = self._new(socket_path=str(self.tmp / "missing.sock"))
+        surf = ctrl.window.surface
+        self.assertEqual(store.data["data_mode"], "live")
+        self.assertTrue(ctrl.worker.is_active())
+        self.assertFalse(surf.sample)
+        self.assertTrue(wait_until(lambda: surf.data.status == "OFFLINE", 5000))
+        self.assertEqual(surf.data.cpu.model, "N/A")
+        self.assertEqual(surf.data.cpu.usage_text, "N/A")
+        self.assertFalse(ctrl.connected)
+        diag = ctrl.diagnostics_snapshot()
+        self.assertEqual(diag["status"], "OFFLINE")
+        self.assertEqual(diag["socket_path"], str(self.tmp / "missing.sock"))
+        self.assertTrue(diag["last_error"])
+        self.assertIn("OFFLINE", ctrl.window.toolTip())
+        # Default single-line ticker is one compact row matching its content.
+        hint = surf.sizeHint()
+        self.assertLessEqual(ctrl.window.height(), 50)
+        self.assertEqual(ctrl.window.height(), hint.height())
+        self.assertLessEqual(ctrl.window.maximumHeight(), 50)
 
     def test_activate_all_87_entries_switches_design_without_errors(self):
         ctrl, store = self._new()
@@ -294,9 +321,11 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(bool(ctrl.window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
 
     def test_drag_resize_geometry_and_visibility_persist_across_reload(self):
-        ctrl, store = self._new()
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
+        ctrl.activate_entry("hero-split")
         w = ctrl.window
-        w.setGeometry(140, 160, 700, 260)
+        w.setGeometry(140, 160, 700, 330)
         spin(120)
         # Simulate drag gesture through the widget handlers.
         w._on_drag_started(QPoint(300, 300))
@@ -314,7 +343,8 @@ class ControllerTests(unittest.TestCase):
         w._on_drag_finished()
         spin(80)
         self.assertGreaterEqual(w.width(), 759)
-        self.assertGreaterEqual(w.height(), 299)
+        self.assertGreaterEqual(w.height(), 369)
+        self.assertFalse(store.data["window_auto_fit"])
         ctrl.flush_state()
         saved = json.loads((self.tmp / "settings.json").read_text())
         self.assertEqual((saved["window_x"], saved["window_y"]), (w.x(), w.y()))
@@ -338,19 +368,62 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(ctrl2.window.geometry().getRect(), (w.x(), w.y(), w.width(), w.height()))
         self.assertTrue(ctrl2.window.isVisible())
 
-    def test_reset_size_uses_layout_preferred_size(self):
-        ctrl, store = self._new()
+    def test_reset_size_fits_measured_content(self):
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
         ctrl.activate_entry("micro-panel")
+        surf = ctrl.window.surface
+        expected = ctrl._capped_size(surf.sizeHint())
         ctrl.window.resize(900, 500)
+        spin(30)
         ctrl.reset_size()
         spin(60)
-        pw, ph = ctrl.lm.preferred_size(ctrl.lm.layout("micro-panel"))
-        self.assertLessEqual(ctrl.window.width(), max(320, pw))
-        self.assertGreaterEqual(ctrl.window.width(), 320)
-        self.assertLessEqual(ctrl.window.height(), max(48, ph))
+        self.assertEqual((ctrl.window.width(), ctrl.window.height()), expected)
+        self.assertTrue(store.data["window_auto_fit"])
+
+    def test_content_based_sizing_for_single_line_panel_and_style(self):
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
+        surf = ctrl.window.surface
+        # Default single-line ticker: compact one-row geometry from content.
+        ticker_hint = surf.sizeHint()
+        self.assertEqual(surf.entry.id, "classic-ticker")
+        self.assertLessEqual(ticker_hint.height(), 50)
+        self.assertLessEqual(ctrl.window.height(), 50)
+        self.assertEqual(ctrl.window.height(), ticker_hint.height())
+        # Every inline design stays a single compact row.
+        for e in ctrl.lm.ticker_entries + [ctrl.lm.layout(x) for x in
+                                           ("one-line", "ultra-compact", "inline-rail",
+                                            "ticker-strip-lab")]:
+            ctrl.activate_entry(e.id)
+            h = surf.sizeHint().height()
+            self.assertLessEqual(h, 56, e.id)
+            self.assertEqual(ctrl.window.height(), ctrl._capped_size(surf.sizeHint())[1], e.id)
+        # Switching to a panel layout grows to the panel's content size, and
+        # switching back shrinks to one compact line again.
+        ctrl.activate_entry("hero-split")
+        panel_hint = surf.sizeHint()
+        self.assertGreater(panel_hint.height(), 150)
+        self.assertEqual((ctrl.window.width(), ctrl.window.height()),
+                         ctrl._capped_size(panel_hint))
+        ctrl.activate_entry("classic-ticker")
+        self.assertEqual(ctrl.window.height(), ctrl._capped_size(surf.sizeHint())[1])
+        # Font size / padding user adjustment changes measured size + window.
+        base = surf.sizeHint()
+        ctrl.set_render_style(135, 100, 130)
+        larger = surf.sizeHint()
+        self.assertGreater(larger.height(), base.height())
+        self.assertGreater(larger.width(), base.width())
+        self.assertEqual((ctrl.window.width(), ctrl.window.height()),
+                         ctrl._capped_size(larger))
+        self.assertEqual(store.data["font_size"], 135)
+        self.assertEqual(store.data["padding"], 130)
+        ctrl.set_render_style(100, 100, 100)
+        self.assertEqual(surf.sizeHint(), base)
 
     def test_data_mode_preview_vs_live_offline(self):
-        ctrl, store = self._new(socket_path=str(self.tmp / "missing.sock"))
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
         surf = ctrl.window.surface
         self.assertEqual(store.data["data_mode"], "preview")
         self.assertTrue(surf.sample)
@@ -384,22 +457,42 @@ class ControllerTests(unittest.TestCase):
         st2 = ctrl.store.__class__(self.tmp / "settings.json"); st2.load()
         self.assertEqual(st2.data["socket_path"], "/tmp/x.sock")
 
-    def test_settings_dialog_values_and_apply(self):
-        ctrl, store = self._new()
-        ctrl.show_settings.__self__  # controller exists
+    def test_settings_dialog_values_diagnostics_and_apply(self):
+        ctrl, store = self._new(data_mode="preview",
+                                socket_path=str(self.tmp / "missing.sock"))
         from app.window import SettingsDialog
-        dlg = SettingsDialog(ctrl.window, dict(store.data), autostart_supported=True)
+        reconnects = []
+        dlg = SettingsDialog(ctrl.window, dict(store.data), autostart_supported=True,
+                             diagnostics=ctrl.diagnostics_snapshot(),
+                             diagnostics_provider=ctrl.diagnostics_snapshot,
+                             on_reconnect=lambda: (reconnects.append(1), ctrl.reconnect_backend()))
         self.assertIsInstance(dlg, QDialog)
         self.assertEqual(dlg.opacity_slider.value(), 97)
         self.assertEqual(dlg.mode_combo.currentData(), "preview")
         self.assertEqual(dlg.refresh_spin.value(), 1000)
+        self.assertEqual((dlg.font_spin.value(), dlg.spacing_spin.value(), dlg.padding_spin.value()),
+                         (100, 100, 100))
+        # Diagnostics section shows live connection details; never in widget chrome.
+        self.assertEqual(dlg.diag_labels["socket_path"].text(), str(self.tmp / "missing.sock"))
+        self.assertIn(dlg.diag_labels["status"].text(), ("DEMO / PREVIEW", "OFFLINE", "ONLINE"))
+        self.assertIn("ms", dlg.diag_labels["interval_ms"].text())
+        self.assertTrue(dlg.reconnect_btn.isEnabled())
+        dlg.reconnect_btn.click()
+        self.assertTrue(reconnects)
         dlg.opacity_slider.setValue(55)
-        dlg.mode_combo.setCurrentIndex(0)
+        dlg.mode_combo.setCurrentIndex(dlg.mode_combo.findData("preview"))
         dlg.refresh_spin.setValue(1500)
+        dlg.font_spin.setValue(115)
+        dlg.spacing_spin.setValue(110)
+        dlg.padding_spin.setValue(105)
         dlg.click_check.setChecked(True)
         vals = dlg.values()
         self.assertAlmostEqual(vals["opacity"], 0.55)
+        self.assertEqual(vals["data_mode"], "preview")
         self.assertEqual(vals["refresh_interval_ms"], 1500)
+        self.assertEqual(vals["font_size"], 115)
+        self.assertEqual(vals["spacing"], 110)
+        self.assertEqual(vals["padding"], 105)
         self.assertTrue(vals["click_through"])
         self.assertFalse(vals["startup_enabled"])
         old = os.environ.get("XDG_CONFIG_HOME")
@@ -410,6 +503,8 @@ class ControllerTests(unittest.TestCase):
             self.assertAlmostEqual(ctrl.window.windowOpacity(), 0.55, places=2)
             self.assertTrue(ctrl.window.is_click_through())
             self.assertEqual(store.data["refresh_interval_ms"], 1500)
+            self.assertEqual(store.data["font_size"], 115)
+            self.assertEqual(ctrl.renderer.style_key, (115, 110, 105))
             self.assertTrue(store.startup_entry_exists())
             vals["startup_enabled"] = False
             ctrl._apply_settings(vals)
@@ -493,7 +588,8 @@ class GalleryTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
-        self.ctrl, self.store = make_controller(self.tmp)
+        self.ctrl, self.store = make_controller(
+            self.tmp, data_mode="preview", socket_path=str(self.tmp / "missing.sock"))
         self.addCleanup(lambda: self.ctrl.shutdown(app_quit=False))
         self.g = self.ctrl.gallery
         self.ctrl.show_gallery()

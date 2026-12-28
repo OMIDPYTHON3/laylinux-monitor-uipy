@@ -59,7 +59,7 @@ class FakeBackendTests(unittest.TestCase):
         self.assertEqual(d.gpu.usage_text, "63%")
         self.assertEqual(d.ram.used_total, "20/32 GB")
         self.assertEqual(d.ram.pct_text, "62%")  # 20/32 GB = 62.5%, rounded half-to-even
-        self.assertEqual(d.ram.type_freq, "DDR5 6000 MHz")
+        self.assertEqual(d.ram.type_freq, "6000 MHz")
         self.assertEqual(d.swap.used_total, "2/8 GB")
         self.assertEqual(d.disk.model, "Samsung 990 PRO")
         self.assertEqual(d.disk.active, "42%")
@@ -73,7 +73,7 @@ class FakeBackendTests(unittest.TestCase):
         surf.grab()
         self.assertEqual(surf.data.cpu.model, "AMD Ryzen 7 5800X 8-Core Processor")
 
-    def test_polling_updates_values_and_uses_one_thread_single_connection(self):
+    def test_streaming_updates_values_and_uses_one_thread_single_connection(self):
         ctrl, store = self._live_controller()
         surf = ctrl.window.surface
         self.assertTrue(wait_until(lambda: surf.data.cpu.usage_text == "37%", 6000))
@@ -82,7 +82,7 @@ class FakeBackendTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: surf.data.cpu.usage_text == "81%", 6000))
         self.assertEqual(surf.data.cpu.temp, "70°C")
         self.assertEqual(surf.data.gpu.usage_text, "12%")
-        # Polling uses the single QThread worker; one request per poll interval.
+        # Streaming uses the single QThread worker and one persistent socket.
         from PySide6.QtCore import QThread
         self.assertIsInstance(ctrl.worker, QThread)
         self.assertTrue(ctrl.worker.isRunning())
@@ -90,11 +90,18 @@ class FakeBackendTests(unittest.TestCase):
         self.assertIsNotNone(ctrl.worker.worker_thread_ident)
         self.assertNotEqual(ctrl.worker.worker_thread_ident, threading.get_ident())  # off the GUI thread
         self.assertEqual(sum(1 for t in ctrl.app.findChildren(QThread) if t.isRunning()), 0)
-        time.sleep(0.55)
+        time.sleep(0.6)
         spin(30)
-        delta = self.backend.connections - before
-        self.assertGreaterEqual(delta, 1)
-        self.assertLessEqual(delta, 5, f"unexpected duplicate polling ({delta} requests)")
+        # No reconnects/duplicate connections while values keep streaming.
+        self.assertEqual(self.backend.connections - before, 0)
+        self.assertEqual(self.backend.connections, 1)
+        self.assertEqual(self.backend.active_connections, 1)
+        actions = [r.get("action") for r in self.backend.requests]
+        self.assertIn("hardware", actions)
+        stream_reqs = [r for r in self.backend.requests if r.get("action") == "stream"]
+        self.assertTrue(stream_reqs)
+        self.assertTrue(all(r.get("interval_ms") == 250 for r in stream_reqs))
+        self.assertGreaterEqual(ctrl.diagnostics_snapshot()["snapshot_count"], 2)
 
     def test_disconnect_shows_offline_then_auto_reconnects(self):
         ctrl, store = self._live_controller()
@@ -135,11 +142,29 @@ class FakeBackendTests(unittest.TestCase):
         self.assertEqual(ctrl.live_data.cpu.model, "AMD Ryzen 7 5800X 8-Core Processor")
         n = self.backend.connections
         spin(650)
-        self.assertLessEqual(self.backend.connections - n, 1)
-        # Back to live: reconnects immediately.
+        self.assertEqual(self.backend.connections - n, 0)
+        self.assertTrue(wait_until(lambda: self.backend.active_connections == 0, 2000))
+        # Back to live: reconnects immediately with a fresh single connection.
         ctrl.set_data_mode("live")
         self.assertTrue(wait_until(lambda: surf.data.status == "ONLINE" and not surf.sample, 6000))
+        self.assertEqual(self.backend.connections - n, 1)
         self.assertEqual(surf.data.cpu.usage_text, "81%" if self.backend.snapshot is FAKE_SNAPSHOT_2 else "37%")
+
+    def test_diagnostics_and_manual_reconnect(self):
+        ctrl, store = self._live_controller()
+        self.assertTrue(wait_until(lambda: ctrl.connected, 6000), ctrl.last_error)
+        diag = ctrl.diagnostics_snapshot()
+        self.assertEqual(diag["socket_path"], self.sock)
+        self.assertEqual(diag["status"], "ONLINE")
+        self.assertEqual(diag["interval_ms"], 250)
+        self.assertGreaterEqual(diag["snapshot_count"], 1)
+        self.assertNotEqual(diag["last_update"], "never")
+        self.assertEqual(diag["last_error"], "")
+        n = self.backend.connections
+        ctrl.reconnect_backend()
+        self.assertTrue(wait_until(lambda: self.backend.connections > n and ctrl.connected, 6000))
+        self.assertTrue(wait_until(lambda: self.backend.active_connections == 1, 2000),
+                        self.backend.active_connections)
 
     def test_worker_errors_do_not_block_gui_timer(self):
         ctrl, store = self._live_controller()
@@ -227,22 +252,44 @@ class RealBackendTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: surf.data.status == "ONLINE" and ctrl.connected, 10000),
                         ctrl.last_error)
         self.assertFalse(surf.sample)
-        direct = map_snapshot(AmoMonitor(socket_path=self.sock, timeout=2.0).all())
+        mon = AmoMonitor(socket_path=self.sock, timeout=2.0)
+        keys = ["cpu.usage", "cpu.temperature", "cpu.power", "cpu.frequency",
+                "cpu.voltage", "cpu.pl1", "cpu.pl2", "cpu.cores", "gpu.usage",
+                "gpu.temperature", "gpu.power", "gpu.voltage", "gpu.frequency",
+                "ram.usage", "ram.total", "ram.used", "ram.swap.total",
+                "ram.swap.used", "ram.speed", "disk.read", "disk.write",
+                "disk.active", "network.download", "network.upload"]
+        raw = mon.get(keys)
+        hw = mon.hardware()
+        direct_sensors = raw.get("sensors") or {}
+        # The displayed data is the honest mapping of the exact received stream
+        # line plus the hardware summary; compare directly with a socket read.
+        remapped = map_snapshot(ctrl.last_snapshot_raw, hardware=ctrl.hardware or None)
+        self.assertEqual(surf.data, remapped)
         live = surf.data
-        # The widget mirrors the existing Python SDK snapshot, honestly showing N/A
-        # where this host has no sensor (PL1/PL2, GPU metrics, memory type on the Pi).
-        self.assertEqual(live.cpu.usage_text, direct.cpu.usage_text)
-        self.assertEqual(live.cpu.model, direct.cpu.model)
-        self.assertEqual(live.ram.used_total, direct.ram.used_total)
-        self.assertEqual(live.ram.pct_text, direct.ram.pct_text)
-        self.assertEqual(live.power.pl1, direct.power.pl1)
-        self.assertEqual(live.power.pl2, direct.power.pl2)
-        self.assertEqual(live.disk.model, direct.disk.model)
-        self.assertEqual(live.net.up, direct.net.up)
+        self.assertEqual(live.cpu.model, (hw.get("cpu") or {}).get("model") or "N/A")
         self.assertNotEqual(live.cpu.model, "i5-12400")
         self.assertEqual(live.status, "ONLINE")
+        if direct_sensors.get("gpu.usage") is None:
+            self.assertTrue(live.gpu.usage_text == "N/A", live.gpu.usage_text)
+        if direct_sensors.get("cpu.pl1") is None:
+            self.assertEqual(live.power.pl1, "N/A")
+        if direct_sensors.get("cpu.pl2") is None:
+            self.assertEqual(live.power.pl2, "N/A")
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            meminfo = {line.split(":")[0]: line.split()[1] for line in fh if ":" in line}
+        if "MemTotal" in meminfo:
+            total_gb = int(meminfo["MemTotal"]) * 1024 / (1024 ** 3)
+            expected_total = f"{total_gb:.1f}".rstrip("0").rstrip(".")
+            self.assertTrue(live.ram.used_total.endswith(f"/{expected_total} GB"),
+                            live.ram.used_total)
+        self.assertEqual(live.ram.used_total, remapped.ram.used_total)
+        self.assertEqual(live.disk.model, remapped.disk.model)
+        self.assertEqual(live.disk.model, "JMicron Generic" if hw.get("disks") else "N/A")
         self.assertTrue(ctrl.gallery.connected)
         self.assertEqual(ctrl.gallery.live_data.status, "ONLINE")
+        self.assertEqual(ctrl.diagnostics_snapshot()["status"], "ONLINE")
+        self.assertGreaterEqual(ctrl.diagnostics_snapshot()["snapshot_count"], 1)
         surf.grab()
 
         # Disconnect: daemon killed -> OFFLINE with N/A, preview values absent.

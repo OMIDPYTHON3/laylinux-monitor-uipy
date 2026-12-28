@@ -7,17 +7,23 @@ from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .layout_manager import DesignEntry
 from .model import DesignData, offline_data
+
+_INLINE_MIN_W = 140
+_MAX_H = 16777215
 
 
 class WidgetSurface(QWidget):
     """Paints the active design and handles ticker scrolling / window gestures.
 
     The surface itself never talks to the backend; it only receives already
-    mapped :class:`DesignData` from the controller on the GUI thread.
+    mapped :class:`DesignData` from the controller on the GUI thread.  Its
+    size hint and minimum size hint are measured from the rendered content so
+    single-line layouts stay one compact row and panel layouts fit their
+    content without oversized fixed placeholders.
     """
 
     dragStarted = Signal(QPoint)
@@ -27,6 +33,7 @@ class WidgetSurface(QWidget):
     hoverChanged = Signal(bool)
     contextMenuRequested = Signal(QPoint)
     doubleClicked = Signal()
+    preferredSizeChanged = Signal(QSize, QSize)
 
     EDGE = 8
 
@@ -36,7 +43,9 @@ class WidgetSurface(QWidget):
         self.lm = layout_manager
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
-        self.setMinimumSize(260, 40)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(_INLINE_MIN_W)
+        self.setMinimumHeight(24)
 
         self.entry: DesignEntry = layout_manager.layout(layout_manager.default_layout)
         self.layout_entry: DesignEntry = self.entry
@@ -47,6 +56,7 @@ class WidgetSurface(QWidget):
         self.scroll_x: float = 0.0
         self.content_w: float = 0.0
         self.max_scroll: float = 0.0
+        self._natural = QSize(900, 44)
 
         self._hover = False
         self._press_pos: Optional[QPoint] = None
@@ -70,7 +80,7 @@ class WidgetSurface(QWidget):
         else:
             self.layout_entry = layout_entry if (layout_entry is not None and layout_entry.kind != "theme") else entry
         self.scroll_x = 0.0
-        self._update_scroll_metrics()
+        self._refresh_sizing()
         self.update()
 
     def set_data(self, data: DesignData, sample: Optional[bool] = None) -> None:
@@ -87,12 +97,63 @@ class WidgetSurface(QWidget):
     def set_custom_name(self, name: str) -> None:
         if name != self.custom_name:
             self.custom_name = name
-            self._update_scroll_metrics()
+            self._refresh_sizing()
             self.update()
+
+    def set_render_style(self, font_size: int = 100, spacing: int = 100,
+                         padding: int = 100) -> None:
+        self.renderer.set_style(font_size, spacing, padding)
+        self._refresh_sizing()
+        self.update()
 
     @property
     def is_inline(self) -> bool:
         return bool(self.layout_entry.inline)
+
+    def status_label(self) -> str:
+        """Status text as rendered: preview data is always clearly DEMO."""
+        return "DEMO" if self.sample else self.data.status
+
+    # ---- content-based sizing -------------------------------------------
+    def natural_size(self) -> QSize:
+        try:
+            w, h = self.renderer.natural_size(
+                self.layout_entry, self.palette_id, self.data,
+                name=self.custom_name, sample=self.sample,
+                layout_entry=self.layout_entry,
+            )
+            return QSize(int(w), int(h))
+        except Exception:
+            return QSize(900, 44 if self.is_inline else 320)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        nat = self._natural
+        if self.is_inline:
+            return QSize(_INLINE_MIN_W, nat.height())
+        return QSize(min(300, nat.width()), nat.height())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self._natural)
+
+    def _refresh_sizing(self) -> None:
+        prev = QSize(self._natural)
+        prev_min = self.minimumSizeHint()
+        self._natural = self.natural_size()
+        if self.is_inline:
+            # Single-line layouts are exactly one compact row tall.
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self.setMinimumWidth(_INLINE_MIN_W)
+            self.setMinimumHeight(self._natural.height())
+            self.setMaximumHeight(self._natural.height())
+        else:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.setMinimumWidth(min(300, self._natural.width()))
+            self.setMinimumHeight(self._natural.height())
+            self.setMaximumHeight(_MAX_H)
+        self.updateGeometry()
+        self._update_scroll_metrics()
+        if self._natural != prev or self.minimumSizeHint() != prev_min:
+            self.preferredSizeChanged.emit(QSize(self._natural), self.minimumSizeHint())
 
     # ---- horizontal ticker scrolling ------------------------------------
     def _update_scroll_metrics(self) -> None:
@@ -101,6 +162,7 @@ class WidgetSurface(QWidget):
                 cw = self.renderer.content_width(
                     self.layout_entry, self.data, width=float(self.width()), height=float(self.height()),
                     name=self.custom_name, sample=self.sample,
+                    layout_entry=self.layout_entry, palette_id=self.palette_id,
                 )
             except Exception:
                 cw = float(self.width())
@@ -287,4 +349,4 @@ class WidgetSurface(QWidget):
         event.ignore()
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(820, 320)
+        return QSize(self._natural)

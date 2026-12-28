@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Callable, Dict, Optional, Tuple
 
 from PySide6.QtCore import QRectF, QSizeF, Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QFontMetricsF, QImage, QPainter
 
 from .components import layouts_lab, layouts_original, lines
 from .components.primitives import Canvas
@@ -69,6 +69,31 @@ class DesignRenderer:
         self.tm = theme_manager
         self.lm = layout_manager
         self.layouts = dict(LAYOUT_FUNCTIONS)
+        # User-adjustable presentation scale (percent values 100 == default).
+        self.font_size = 100
+        self.spacing = 100
+        self.padding = 100
+
+    # ---- user presentation style ---------------------------------------
+    def set_style(self, font_size: int = 100, spacing: int = 100, padding: int = 100) -> None:
+        self.font_size = max(70, min(180, int(font_size)))
+        self.spacing = max(50, min(200, int(spacing)))
+        self.padding = max(50, min(200, int(padding)))
+
+    @property
+    def style_key(self) -> tuple:
+        return (self.font_size, self.spacing, self.padding)
+
+    def _canvas(self, painter: QPainter, rect: QRectF, palette_id: str, data: DesignData,
+                *, name: str = "", sample: bool = False, thumb: bool = False,
+                scroll_x: float = 0.0, radius: float = 14.0,
+                entry_id: str = "") -> Canvas:
+        return Canvas(
+            painter, rect, self.tm.palette(palette_id), palette_id, self.tm, data,
+            name=name, sample=sample, thumb=thumb, scroll_x=scroll_x, radius=radius,
+            entry_id=entry_id, font_scale=self.font_size / 100.0,
+            spacing_scale=self.spacing / 100.0, padding_scale=self.padding / 100.0,
+        )
 
     # ---- validation -----------------------------------------------------
     def validate(self) -> Tuple[int, int]:
@@ -135,9 +160,9 @@ class DesignRenderer:
         painter.translate(ox, oy)
         painter.scale(scale, scale)
 
-        canvas = Canvas(painter, QRectF(0, 0, lw, lh), palette, palette_id, self.tm, data,
-                        name=name, sample=sample, thumb=thumb, scroll_x=scroll_x,
-                        radius=radius, entry_id=layout.id)
+        canvas = self._canvas(painter, QRectF(0, 0, lw, lh), palette_id, data,
+                              name=name, sample=sample, thumb=thumb, scroll_x=scroll_x,
+                              radius=radius, entry_id=layout.id)
         try:
             if layout.inline:
                 variant, family = self._line_args(layout)
@@ -155,25 +180,72 @@ class DesignRenderer:
             painter.restore()
 
     def content_width(self, entry: DesignEntry, data: DesignData, *, width: float = 920.0,
-                      height: float = 72.0, name: str = "", sample: bool = False) -> float:
+                      height: float = 72.0, name: str = "", sample: bool = False,
+                      layout_entry: Optional[DesignEntry] = None,
+                      palette_id: Optional[str] = None) -> float:
         """Total natural width of an inline design at the given viewport size."""
-        layout = entry
-        palette_id = entry.id
-        if entry.kind == "theme":
-            layout = self.lm.layout(self.lm.default_layout)
-            palette_id = entry.id
+        layout, _resolved = self.resolve(entry, layout_entry)
+        if palette_id is None:
+            if entry.kind == "theme":
+                palette_id = entry.id
+            elif entry.palette_id:
+                palette_id = entry.palette_id
+            else:
+                palette_id = self.lm.default_theme
         if not layout.inline:
             return float(width)
         img = QImage(1, 1, QImage.Format.Format_ARGB32)
         p = QPainter(img)
         try:
-            canvas = Canvas(p, QRectF(0, 0, width, height), self.tm.palette(palette_id), palette_id,
-                            self.tm, data, name=name, sample=sample, thumb=False, scroll_x=0.0,
-                            radius=14.0, entry_id=layout.id)
+            canvas = self._canvas(p, QRectF(0, 0, width, height), palette_id, data,
+                                  name=name, sample=sample, thumb=False, scroll_x=0.0,
+                                  radius=14.0, entry_id=layout.id)
             variant, family = self._line_args(layout)
             return float(lines.line_content_width(canvas, variant, family))
         finally:
             p.end()
+
+    def _line_height(self, layout: DesignEntry, palette_id: str, data: DesignData,
+                     *, name: str = "", sample: bool = False) -> float:
+        img = QImage(1, 1, QImage.Format.Format_ARGB32)
+        p = QPainter(img)
+        try:
+            canvas = self._canvas(p, QRectF(0, 0, 10000.0, 200.0), palette_id, data,
+                                  name=name, sample=sample, thumb=False, radius=14.0,
+                                  entry_id=layout.id)
+            variant, family = self._line_args(layout)
+            return float(lines.line_content_height(canvas, variant, family))
+        finally:
+            p.end()
+
+    def natural_size(self, entry: DesignEntry, palette_id: str, data: DesignData,
+                     *, name: str = "", sample: bool = False,
+                     layout_entry: Optional[DesignEntry] = None) -> Tuple[int, int]:
+        """Measure the content-based natural size of a design (pixels)."""
+        layout, resolved_palette = self.resolve(entry, layout_entry)
+        if entry.kind == "theme":
+            palette_id = entry.id
+        elif entry.palette_id:
+            palette_id = entry.palette_id
+        elif not palette_id:
+            palette_id = resolved_palette
+        if layout.inline:
+            cw = self.content_width(layout, data, width=10000.0, height=120.0,
+                                    name=name, sample=sample, layout_entry=layout,
+                                    palette_id=palette_id)
+            ch = self._line_height(layout, palette_id, data, name=name, sample=sample)
+            return (int(max(120.0, round(cw))), int(max(24.0, round(ch))))
+        base_w, base_h = self.lm.preferred_size(layout)
+        fs = self.font_size / 100.0
+        sp = 0.5 + 0.5 * (self.spacing / 100.0)
+        pd = 0.8 + 0.2 * (self.padding / 100.0)
+        # Measure header text with QFontMetrics to guarantee room for name/time.
+        hdr = 0.0
+        if name:
+            hdr += float(QFontMetricsF(self.tm.font(palette_id, 9.8 * fs, 600)).horizontalAdvance(name)) + 90.0
+        width = max(base_w * fs * pd, min(base_w * 1.25, hdr + 120.0))
+        height = max(120.0, base_h * fs * pd * sp)
+        return (int(round(width)), int(round(height)))
 
     @staticmethod
     def paint_icon(painter: QPainter, size: int) -> None:

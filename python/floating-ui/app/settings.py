@@ -21,13 +21,17 @@ DEFAULTS: Dict[str, Any] = {
     "favorites": [],
     "window_x": None,
     "window_y": None,
-    "window_width": 820,
-    "window_height": 320,
+    "window_width": 900,
+    "window_height": 48,
+    "window_auto_fit": True,
     "opacity": 0.97,
     "refresh_interval_ms": 1000,
     "startup_enabled": False,
     "window_visible": True,
-    "data_mode": "preview",
+    "data_mode": "live",
+    "font_size": 100,
+    "spacing": 100,
+    "padding": 100,
     "always_on_top": True,
     "click_through": False,
     "socket_path": "/run/amo-monitor/monitor.sock",
@@ -122,7 +126,12 @@ class SettingsStore:
         for key in ("window_x", "window_y"):
             v = out.get(key)
             out[key] = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-        for key, lo, hi in (("window_width", 320, 4000), ("window_height", 44, 3000)):
+        for key, lo, hi in (("window_width", 180, 4000), ("window_height", 24, 3000)):
+            try:
+                out[key] = max(lo, min(hi, int(out.get(key, DEFAULTS[key]))))
+            except (TypeError, ValueError):
+                out[key] = DEFAULTS[key]
+        for key, lo, hi in (("font_size", 70, 180), ("spacing", 50, 200), ("padding", 50, 200)):
             try:
                 out[key] = max(lo, min(hi, int(out.get(key, DEFAULTS[key]))))
             except (TypeError, ValueError):
@@ -137,7 +146,8 @@ class SettingsStore:
             out["refresh_interval_ms"] = 1000
         out["startup_enabled"] = bool(out.get("startup_enabled", False))
         out["window_visible"] = bool(out.get("window_visible", True))
-        out["data_mode"] = out.get("data_mode") if out.get("data_mode") in ("preview", "live") else "preview"
+        out["data_mode"] = out.get("data_mode") if out.get("data_mode") in ("preview", "live") else DEFAULTS["data_mode"]
+        out["window_auto_fit"] = bool(out.get("window_auto_fit", True))
         out["always_on_top"] = bool(out.get("always_on_top", True))
         out["click_through"] = bool(out.get("click_through", False))
         for key in ("socket_path", "http_url", "api_key"):

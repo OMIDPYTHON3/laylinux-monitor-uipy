@@ -2,8 +2,9 @@
 """AMO Monitor — native PySide6 floating widget and Design Gallery.
 
 Run:
-    python3 main.py                 # floating widget (preview by default)
-    python3 main.py --mode live     # poll the existing AMO Monitor backend
+    python3 main.py                 # floating widget (live streaming by default)
+    python3 main.py --mode preview  # isolated DEMO/PREVIEW sample data
+    python3 main.py --mode live     # stream the existing AMO Monitor backend
     python3 main.py --gallery       # open the gallery on start
 
 Pure Python + Qt Widgets/QPainter/QSS. No web view, browser or web server.
@@ -15,6 +16,7 @@ import argparse
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -62,23 +64,33 @@ class AppController(QObject):
 
         self._validate_settings()
         s = self.store.data
+        self.renderer.set_style(int(s.get("font_size", 100)), int(s.get("spacing", 100)),
+                                int(s.get("padding", 100)))
         self.demo: DesignData = demo_data()
         self.live_data: DesignData = offline_data()
         self.connected = False
         self.last_error = ""
+        self.hardware: dict = {}
+        self.last_snapshot_raw: Optional[dict] = None
+        self.snapshot_count = 0
+        self.last_success_time = ""
+        self.worker_status: dict = {}
         self._quitting = False
+        self._fitting = False
+        self._last_fit_size: Optional[tuple] = None
 
         self.icon = make_icon(self.renderer)
         self.app.setWindowIcon(self.icon)
 
-        geometry = self._initial_geometry(s)
+        hint = self._natural_hint()
+        geometry = self._initial_geometry(s, hint)
         self.window = FloatingWindow(
             self.renderer, self.lm, geometry=geometry,
             always_on_top=bool(s.get("always_on_top", True)),
         )
         self.window.setWindowIcon(self.icon)
         self.window.set_opacity_value(float(s.get("opacity", 0.97)))
-        self.window.set_data_mode(s.get("data_mode", "preview"))
+        self.window.set_data_mode(s.get("data_mode", "live"))
 
         self.gallery = GalleryWindow(self.renderer, self.lm)
         self.gallery.setWindowIcon(self.icon)
@@ -92,8 +104,10 @@ class AppController(QObject):
             interval_ms=int(s.get("refresh_interval_ms", 1000)),
         )
         self.worker.snapshotReady.connect(self._on_snapshot)
+        self.worker.hardwareReady.connect(self._on_hardware)
         self.worker.connectionChanged.connect(self._on_connection_changed)
         self.worker.pollFailed.connect(self._on_poll_failed)
+        self.worker.statusChanged.connect(self._on_worker_status)
         self.worker.start()
 
         # ---- timers ---------------------------------------------------------
@@ -118,6 +132,7 @@ class AppController(QObject):
         w.clickThroughToggled.connect(self.set_click_through)
         w.alwaysOnTopToggled.connect(self.set_always_on_top)
         w.resetSizeRequested.connect(lambda: self.reset_size())
+        w.userResized.connect(self._on_user_resized)
         w.quitRequested.connect(self.quit)
         w.geometryChanged.connect(self._on_geometry_changed)
         w.visibilityChanged.connect(self._on_visibility_changed)
@@ -134,7 +149,7 @@ class AppController(QObject):
         self._settings_dialog: Optional[SettingsDialog] = None
 
         # ---- initial state --------------------------------------------------
-        self._sync_all()
+        self._sync_all(fit=bool(s.get("window_auto_fit", True)))
         if s.get("click_through"):
             self.window.set_click_through(True)
         self._apply_data_mode_to_worker()
@@ -159,18 +174,62 @@ class AppController(QObject):
                              if k in self.lm.by_id and v}
         s["favorites"] = [k for k in s.get("favorites", []) if k in self.lm.by_id]
 
-    def _initial_geometry(self, s: dict) -> tuple:
-        w = int(s.get("window_width", 820))
-        h = int(s.get("window_height", 320))
+    def _screen_avail(self) -> QRect:
         screen = self.app.primaryScreen()
-        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1440, 900)
+        return screen.availableGeometry() if screen is not None else QRect(0, 0, 1440, 900)
+
+    def _natural_hint(self) -> QSize:
+        layout = self._active_layout()
+        theme = str(self.store.data.get("selected_theme") or self.lm.default_theme)
+        data, sample = self._current_data()
+        try:
+            w, h = self.renderer.natural_size(
+                layout, theme, data, name=self._custom_name_for_widget(layout),
+                sample=sample, layout_entry=layout,
+            )
+            return QSize(int(w), int(h))
+        except Exception:
+            return QSize(900, 44 if layout.inline else 320)
+
+    def _capped_size(self, hint: QSize) -> tuple:
+        avail = self._screen_avail()
+        max_w = max(180, avail.width() - 20)
+        max_h = max(24, avail.height() - 60)
+        w = max(180, min(int(hint.width()), max_w))
+        h = max(24, min(int(hint.height()), max_h))
+        return w, h
+
+    def _initial_geometry(self, s: dict, hint: QSize) -> tuple:
+        if bool(s.get("window_auto_fit", True)):
+            w, h = self._capped_size(hint)
+        else:
+            w = max(180, min(4000, int(s.get("window_width", 900))))
+            h = max(24, min(3000, int(s.get("window_height", 48))))
+        avail = self._screen_avail()
         x, y = s.get("window_x"), s.get("window_y")
         if x is None or y is None:
             x = avail.x() + max(12, avail.width() - w - 28)
             y = avail.y() + 32
         x = max(avail.x() - w + 80, min(int(x), avail.x() + avail.width() - 80))
         y = max(avail.y(), min(int(y), avail.y() + avail.height() - 40))
-        return (x, y, w, h)
+        return (int(x), int(y), int(w), int(h))
+
+    def _fit_window_to_content(self) -> None:
+        """Match window geometry to the measured rendered content."""
+        surf = self.window.surface
+        surf._refresh_sizing()
+        hint = self.window.natural_size()
+        w, h = self._capped_size(hint)
+        avail = self._screen_avail()
+        x = max(avail.x() - w + 80, min(self.window.x(), avail.x() + avail.width() - 80))
+        y = max(avail.y(), min(self.window.y(), avail.y() + avail.height() - 40))
+        self._fitting = True
+        try:
+            self.window.setGeometry(int(x), int(y), int(w), int(h))
+            self._last_fit_size = (int(w), int(h))
+            self.store.data["window_auto_fit"] = True
+        finally:
+            self._fitting = False
 
     # ---- state sync ---------------------------------------------------------
     def _active_layout(self) -> DesignEntry:
@@ -184,7 +243,7 @@ class AppController(QObject):
     def _custom_name_for_widget(self, layout: DesignEntry) -> str:
         return self.store.custom_name(layout.id, "")
 
-    def _sync_all(self) -> None:
+    def _sync_all(self, fit: Optional[bool] = None) -> None:
         s = self.store.data
         theme = str(s["selected_theme"])
         layout = self._active_layout()
@@ -192,10 +251,14 @@ class AppController(QObject):
         self.window.surface.set_design(layout, theme, layout_entry=layout)
         self.window.surface.set_custom_name(self._custom_name_for_widget(layout))
         self.window.surface.set_data(data, sample=sample)
-        self.window.set_data_mode(str(s.get("data_mode", "preview")))
+        self.window.set_data_mode(str(s.get("data_mode", "live")))
+        if fit is None:
+            fit = bool(s.get("window_auto_fit", True))
+        if fit:
+            self._fit_window_to_content()
         self.gallery.set_catalog_state(theme, layout.id, list(s.get("favorites", [])),
                                        dict(s.get("custom_names", {})))
-        self.gallery.set_data_state(str(s.get("data_mode", "preview")), self.live_data,
+        self.gallery.set_data_state(str(s.get("data_mode", "live")), self.live_data,
                                     self.connected, self.last_error)
         self._update_tray_menu()
         self._update_tooltip()
@@ -206,14 +269,17 @@ class AppController(QObject):
 
     def _update_tooltip(self) -> None:
         s = self.store.data
-        mode = s.get("data_mode", "preview")
+        mode = s.get("data_mode", "live")
         if mode == "preview":
-            tip = "AMO Monitor Widget — preview sample data"
+            tip = "AMO Monitor Widget — PREVIEW (DEMO sample data, not live)"
         else:
             data = self.live_data
-            tip = f"AMO Monitor Widget — {data.status}"
-            if not self.connected and self.last_error:
-                tip += f": {self.last_error}"
+            if self.connected and data.online:
+                tip = f"AMO Monitor Widget — ONLINE · updated {data.updated_label}"
+            else:
+                tip = "AMO Monitor Widget — OFFLINE"
+                if self.last_error:
+                    tip += f": {self.last_error}"
         self.window.setToolTip(tip)
         if self.tray is not None:
             self.tray.setToolTip(tip)
@@ -267,7 +333,7 @@ class AppController(QObject):
         if self.tray is None:
             return
         s = self.store.data
-        mode = s.get("data_mode", "preview")
+        mode = s.get("data_mode", "live")
         self._act_preview.setChecked(mode == "preview")
         self._act_live.setChecked(mode == "live")
         self._act_click.blockSignals(True)
@@ -373,7 +439,10 @@ class AppController(QObject):
         self._apply_data_mode_to_worker()
 
     def _on_snapshot(self, snap: dict) -> None:
-        self.live_data = map_snapshot(snap, online=True)
+        self.last_snapshot_raw = snap
+        self.snapshot_count += 1
+        self.last_success_time = time.strftime("%H:%M:%S")
+        self.live_data = map_snapshot(snap, online=True, hardware=self.hardware or None)
         self.connected = True
         self.last_error = ""
         if self.store.data.get("data_mode") == "live":
@@ -381,13 +450,34 @@ class AppController(QObject):
             self.gallery.on_live_snapshot(self.live_data, True, "")
         self._update_tooltip()
 
+    def _on_hardware(self, hw: dict) -> None:
+        if not isinstance(hw, dict):
+            return
+        self.hardware = dict(hw)
+        # Hardware metadata arrives before streaming; if a snapshot arrived
+        # first, remap it immediately with the now-known model names.
+        if self.last_snapshot_raw is not None:
+            self.live_data = map_snapshot(self.last_snapshot_raw, online=True,
+                                          hardware=self.hardware or None)
+            if self.store.data.get("data_mode") == "live" and self.connected:
+                self._push_widget_data()
+                self.gallery.on_live_snapshot(self.live_data, True, self.last_error)
+                self._update_tooltip()
+
     def _on_connection_changed(self, connected: bool, message: str) -> None:
+        if message == "Preview mode":
+            # Switching to DEMO/preview must not wipe the last live snapshot;
+            # the widget is showing isolated preview data anyway.
+            self.connected = False
+            self._update_tooltip()
+            return
         self.connected = bool(connected)
         if connected:
             self.last_error = ""
         else:
             self.last_error = message or "Backend unavailable"
             self.live_data = offline_data()
+            self.last_snapshot_raw = None
             if self.store.data.get("data_mode") == "live":
                 self._push_widget_data()
                 self.gallery.on_live_snapshot(self.live_data, False, self.last_error)
@@ -398,6 +488,49 @@ class AppController(QObject):
         if not self.connected and self.store.data.get("data_mode") == "live":
             self.gallery.on_live_snapshot(self.live_data, False, self.last_error)
         self._update_tooltip()
+
+    def _on_worker_status(self, status: dict) -> None:
+        if isinstance(status, dict):
+            self.worker_status = dict(status)
+
+    def diagnostics_snapshot(self) -> dict:
+        s = self.store.data
+        mode = s.get("data_mode", "live")
+        if mode == "preview":
+            status = "DEMO / PREVIEW"
+        else:
+            status = "ONLINE" if (self.connected and self.live_data.online) else "OFFLINE"
+        ws = self.worker_status or {}
+        reconnecting = bool(ws.get("reconnecting", False)) and mode == "live"
+        if reconnecting:
+            attempt = int(ws.get("attempt", 0))
+            reconnection = (f"reconnecting (attempt {attempt})" if attempt
+                            else "reconnecting")
+        elif mode == "preview":
+            reconnection = "inactive (preview)"
+        elif self.connected:
+            reconnection = "automatic on disconnect"
+        else:
+            reconnection = "waiting to reconnect"
+        return {
+            "socket_path": str(s.get("socket_path") or DEFAULT_SOCKET),
+            "status": status,
+            "last_update": self.last_success_time or "never",
+            "interval_ms": int(s.get("refresh_interval_ms", 1000)),
+            "snapshot_count": int(self.snapshot_count),
+            "last_error": self.last_error or "",
+            "reconnection": reconnection,
+            "connected": bool(self.connected),
+            "data_mode": mode,
+            "http_url": str(s.get("http_url") or ""),
+        }
+
+    def reconnect_backend(self) -> None:
+        if self.store.data.get("data_mode") != "live":
+            self.set_data_mode("live")
+            return
+        self.last_error = ""
+        self.worker.reconnect_now()
 
     # ---- window options -------------------------------------------------------
     def set_opacity(self, opacity: float) -> None:
@@ -426,6 +559,18 @@ class AppController(QObject):
         self.store.save()
         self.worker.configure(interval_ms=interval)
 
+    def set_render_style(self, font_size: int = 100, spacing: int = 100,
+                         padding: int = 100) -> None:
+        fs = max(70, min(180, int(font_size)))
+        sp = max(50, min(200, int(spacing)))
+        pd = max(50, min(200, int(padding)))
+        s = self.store.data
+        s["font_size"], s["spacing"], s["padding"] = fs, sp, pd
+        self.store.save()
+        self.renderer.set_style(fs, sp, pd)
+        self.window.surface._refresh_sizing()
+        self._sync_all(fit=True)
+
     def configure_backend(self, socket_path: Optional[str] = None, http_url: Optional[str] = None,
                           api_key: Optional[str] = None) -> None:
         s = self.store.data
@@ -441,12 +586,17 @@ class AppController(QObject):
 
     # ---- geometry & visibility ------------------------------------------------
     def _on_geometry_changed(self, x: int, y: int, w: int, h: int) -> None:
-        if self._quitting:
+        if self._quitting or self._fitting:
             return
         if self.window.isMinimized():
             return
         self._pending_geom = (int(x), int(y), int(w), int(h))
         self._geom_timer.start()
+
+    def _on_user_resized(self) -> None:
+        # A manual drag-resize opts out of content auto-fit until "Reset size".
+        self.store.data["window_auto_fit"] = False
+        self.store.save()
 
     def _flush_geometry(self) -> None:
         if self._pending_geom is None:
@@ -455,7 +605,7 @@ class AppController(QObject):
         self._pending_geom = None
         s = self.store.data
         s["window_x"], s["window_y"] = x, y
-        s["window_width"], s["window_height"] = max(260, min(4000, w)), max(40, min(3000, h))
+        s["window_width"], s["window_height"] = max(180, min(4000, w)), max(24, min(3000, h))
         self.store.save()
 
     def flush_state(self) -> None:
@@ -477,17 +627,9 @@ class AppController(QObject):
         self.store.save()
 
     def reset_size(self) -> None:
-        layout = self._active_layout()
-        pw, ph = self.lm.preferred_size(layout)
-        screen = self.app.primaryScreen()
-        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1440, 900)
-        w = max(320, min(pw, avail.width() - 20))
-        h = max(48, min(ph, avail.height() - 60))
-        x = max(avail.x(), min(self.window.x(), avail.x() + avail.width() - w))
-        y = max(avail.y(), min(self.window.y(), avail.y() + avail.height() - h))
-        self.window.setGeometry(x, y, w, h)
-        self._pending_geom = (x, y, w, h)
-        self._geom_timer.start()
+        """Return to the measured content size for the active design."""
+        self._fit_window_to_content()
+        self.store.save()
 
     # ---- windows ---------------------------------------------------------------
     def show_widget(self) -> None:
@@ -510,7 +652,7 @@ class AppController(QObject):
             self.gallery.preview_id = self._active_layout().id
         self.gallery.set_catalog_state(str(s["selected_theme"]), self._active_layout().id,
                                        list(s.get("favorites", [])), dict(s.get("custom_names", {})))
-        self.gallery.set_data_state(str(s.get("data_mode", "preview")), self.live_data,
+        self.gallery.set_data_state(str(s.get("data_mode", "live")), self.live_data,
                                     self.connected, self.last_error)
         self.gallery.show()
         self.gallery.raise_()
@@ -531,7 +673,11 @@ class AppController(QObject):
         s["socket_path"] = vals["socket_path"]
         s["http_url"] = vals["http_url"]
         s["api_key"] = vals["api_key"]
+        s["font_size"] = int(vals.get("font_size", s.get("font_size", 100)))
+        s["spacing"] = int(vals.get("spacing", s.get("spacing", 100)))
+        s["padding"] = int(vals.get("padding", s.get("padding", 100)))
         self.store.apply_startup(bool(vals["startup_enabled"]))
+        self.renderer.set_style(s["font_size"], s["spacing"], s["padding"])
         self.window.set_opacity_value(vals["opacity"])
         self.window.set_always_on_top(vals["always_on_top"])
         self.window.set_click_through(vals["click_through"])
@@ -542,12 +688,18 @@ class AppController(QObject):
             self.set_data_mode(mode)
         else:
             self.store.save()
-            self._sync_all()
+            self.window.surface._refresh_sizing()
+            self._sync_all(fit=True)
             self._apply_data_mode_to_worker()
 
     def show_settings(self) -> None:
         self.flush_state()
-        dlg = SettingsDialog(self.window, dict(self.store.data), autostart_supported=True)
+        dlg = SettingsDialog(
+            self.window, dict(self.store.data), autostart_supported=True,
+            diagnostics=self.diagnostics_snapshot(),
+            diagnostics_provider=self.diagnostics_snapshot,
+            on_reconnect=self.reconnect_backend,
+        )
         self._settings_dialog = dlg
         if dlg.exec() != SettingsDialog.DialogCode.Accepted:
             self._settings_dialog = None
@@ -616,8 +768,9 @@ def main(argv: Optional[list] = None) -> int:
     if args.reset_window:
         store.data["window_x"] = None
         store.data["window_y"] = None
-        store.data["window_width"] = 820
-        store.data["window_height"] = 320
+        store.data["window_auto_fit"] = True
+        store.data["window_width"] = 900
+        store.data["window_height"] = 48
         store.data["window_visible"] = True
         store.data["click_through"] = False
         changed = True
